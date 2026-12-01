@@ -6,6 +6,7 @@
 * Improve handling of alternative number types in univariate optimization
 * Add conditional likelihood example to docs
 * Improve Fminbox trace printing.
+* NelderMead: callbacks and the trace see the best vertex of the current simplex in `state.x`/`state.f_x` instead of the initial point on every iteration; the trace's first entry is `f(x0)` (#1323)
 * SAMIN returns its results again when it converges (it returned `nothing` since v1.12.0), and keeps searching until `x_abstol` is met instead of stopping once the objective settles
 
 # Optim v0.17.2 release notes

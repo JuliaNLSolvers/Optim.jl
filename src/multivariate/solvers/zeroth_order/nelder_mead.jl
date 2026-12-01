@@ -153,6 +153,7 @@ function reset!(method::NelderMead, state::NelderMeadState, obj, x)
     state.simplex = simplexer(method.initial_simplex, x)
     @assert state.simplex[1] == x
 
+    copyto!(state.x, x)
     state.f_simplex[1] = state.f_x = value!(obj, state.simplex[1])
     for i = 2:length(state.simplex)
         state.f_simplex[i] = value(obj, state.simplex[i])
@@ -292,12 +293,22 @@ function update_state!(f::F, state::NelderMeadState{T}, method::NelderMead) wher
             )
             state.f_simplex[ord] = value(f, state.simplex[ord])
         end
-        step_type = "shrink"
+        state.step_type = "shrink"
         sortperm!(state.i_order, state.f_simplex)
     end
     state.nm_x = nmobjective(state.f_simplex, n, m)
+
+    # Expose the best vertex as the current estimate (e.g. to callbacks).
+    # `after_while!` may still pick the centroid at the end.
+    i_lowest = state.i_order[1]
+    copyto!(state.x, state.simplex[i_lowest])
+    state.f_x = state.f_simplex[i_lowest]
     false
 end
+
+# `update_state!` already sets `state.f_x` to a value it computed, so evaluating
+# `f` at `state.x` again would only cost an extra objective call
+update_fgh!(d, state::NelderMeadState, ::NelderMead) = nothing
 
 function after_while!(f, state, method::NelderMead, options)
     sortperm!(state.i_order, state.f_simplex)
@@ -355,7 +366,7 @@ function trace!(
     update!(
         tr,
         iteration,
-        state.f_lowest,
+        state.f_x,
         state.nm_x,
         dt,
         options.store_trace,
