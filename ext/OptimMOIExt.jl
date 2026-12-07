@@ -22,6 +22,7 @@ mutable struct Optimizer{T} <: MOI.AbstractOptimizer
 
     # Solution attributes.
     results::Union{Nothing,Optim.MultivariateOptimizationResults}
+    primal_status::MOI.ResultStatusCode
 end
 
 function Optimizer{T}() where {T}
@@ -34,6 +35,7 @@ function Optimizer{T}() where {T}
         false,
         Dict{Symbol,Any}(),
         nothing,
+        MOI.NO_SOLUTION,
     )
 end
 Optimizer() = Optimizer{Float64}()
@@ -156,6 +158,7 @@ function MOI.empty!(model::Optimizer)
     model.nlp_model = nothing
     model.sense = MOI.FEASIBILITY_SENSE
     model.results = nothing
+    model.primal_status = MOI.NO_SOLUTION
     return
 end
 
@@ -338,7 +341,8 @@ function MOI.optimize!(model::Optimizer{T}) where {T}
     options = copy(model.options)
     if !nl_constrained && has_bounds && !(method isa IPNewton)
         options = Optim.Options(; options...)
-        model.results = optimize(
+        feasibility_tol = options.outer_g_abstol
+        results = optimize(
             f,
             g!,
             model.variables.lower,
@@ -351,6 +355,7 @@ function MOI.optimize!(model::Optimizer{T}) where {T}
     else
         d = Optim.promote_objtype(method, initial_x, Optim.DEFAULT_AD_TYPE, true, f, g!, h!)
         options = Optim.Options(; Optim.default_options(method)..., options...)
+        feasibility_tol = options.g_abstol
         if nl_constrained || has_bounds
             if nl_constrained
                 lc = [b.lower for b in nlp_data.constraint_bounds]
@@ -396,19 +401,41 @@ function MOI.optimize!(model::Optimizer{T}) where {T}
                     model.variables.upper,
                 )
             end
-            model.results = optimize(d, c, initial_x, method, options)
+            results = optimize(d, c, initial_x, method, options)
         else
-            model.results = optimize(d, initial_x, method, options)
+            results = optimize(d, initial_x, method, options)
         end
     end
+    primal_status = MOI.UNKNOWN_RESULT_STATUS
+    if Optim.converged(results)
+        x = Optim.minimizer(results)
+        feasible = !has_bounds || all(eachindex(x)) do i
+            _in_bounds(x[i], model.variables.lower[i], model.variables.upper[i], feasibility_tol)
+        end
+        if feasible && nl_constrained
+            values = similar(zero_μ)
+            MOI.eval_constraint(evaluator, values, x)
+            feasible = all(eachindex(values)) do i
+                b = nlp_data.constraint_bounds[i]
+                _in_bounds(values[i], b.lower, b.upper, feasibility_tol)
+            end
+        end
+        primal_status = feasible ? MOI.FEASIBLE_POINT : MOI.INFEASIBLE_POINT
+    end
+    model.results = results
+    model.primal_status = primal_status
     return
 end
+
+_in_bounds(x, lower, upper, tol) = isfinite(x) && lower - tol <= x <= upper + tol
 
 function MOI.get(model::Optimizer, ::MOI.TerminationStatus)
     if model.results === nothing
         return MOI.OPTIMIZE_NOT_CALLED
-    elseif Optim.converged(model.results)
+    elseif model.primal_status == MOI.FEASIBLE_POINT
         return MOI.LOCALLY_SOLVED
+    elseif model.primal_status == MOI.INFEASIBLE_POINT
+        return MOI.LOCALLY_INFEASIBLE
     else
         return MOI.OTHER_ERROR
     end
@@ -427,11 +454,7 @@ function MOI.get(model::Optimizer, attr::MOI.PrimalStatus)
     if !(1 <= attr.result_index <= MOI.get(model, MOI.ResultCount()))
         return MOI.NO_SOLUTION
     end
-    if Optim.converged(model.results)
-        return MOI.FEASIBLE_POINT
-    else
-        return MOI.UNKNOWN_RESULT_STATUS
-    end
+    return model.primal_status
 end
 MOI.get(::Optimizer, ::MOI.DualStatus) = MOI.NO_SOLUTION
 
