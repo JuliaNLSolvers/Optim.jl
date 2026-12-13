@@ -1,4 +1,5 @@
 # Optim master release notes
+* Fminbox applies the soft `f_calls_limit` across all barrier iterations and reports the cumulative objective count for the solve. Its convergence status uses the outer tolerances (#1099).
 * The MathOptInterface wrapper reports local infeasibility when the returned point violates a constraint by more than the gradient tolerance.
 * LBFGSB: without bounds the Cauchy point search is skipped once a memory exists, and products over an all-free variable set use BLAS, which cuts the solver's time per iteration on large problems
 * LBFGSB: the line search evaluates the point the iteration accepts, so a step that reaches a bound is no longer evaluated twice; a failed or zero-length line search restarts the memory, or ends the run unconverged, instead of taking a fixed step or ending as converged; MTLS backtracks from non-finite values; a NaN slope or gradient no longer passes the descent and convergence tests
