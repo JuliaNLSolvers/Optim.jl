@@ -3,6 +3,7 @@ using NLSolversBase:
 ####### FIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIX THE MIDDLE OF BOX CASE THAT WAS THERE
 mutable struct BarrierWrapper{TO,TB,Tm,TF,TDF} <: AbstractObjective
     obj::TO
+    initial_f_calls::Int
     b::TB # barrier
     mu::Tm # multiplier
     Fb::TF
@@ -11,7 +12,7 @@ mutable struct BarrierWrapper{TO,TB,Tm,TF,TDF} <: AbstractObjective
     DFtotal::TDF
 end
 
-NLSolversBase.f_calls(obj::BarrierWrapper) = NLSolversBase.f_calls(obj.obj)
+NLSolversBase.f_calls(obj::BarrierWrapper) = NLSolversBase.f_calls(obj.obj) - obj.initial_f_calls
 NLSolversBase.g_calls(obj::BarrierWrapper) = NLSolversBase.g_calls(obj.obj)
 NLSolversBase.jvp_calls(obj::BarrierWrapper) = NLSolversBase.jvp_calls(obj.obj)
 NLSolversBase.h_calls(obj::BarrierWrapper) = NLSolversBase.h_calls(obj.obj)
@@ -20,13 +21,14 @@ NLSolversBase.hvp_calls(obj::BarrierWrapper) = NLSolversBase.hvp_calls(obj.obj)
 function BarrierWrapper(obj::NonDifferentiable, mu, lower, upper)
     barrier_term = BoxBarrier(lower, upper)
 
-    BarrierWrapper(obj, barrier_term, mu, oftype(obj.F, NaN), oftype(obj.F, NaN), nothing, nothing)
+    BarrierWrapper(obj, 0, barrier_term, mu, oftype(obj.F, NaN), oftype(obj.F, NaN), nothing, nothing)
 end
-function BarrierWrapper(obj::OnceDifferentiable, mu, lower, upper)
+function BarrierWrapper(obj::OnceDifferentiable, mu, lower, upper, initial_f_calls = 0)
     barrier_term = BoxBarrier(lower, upper)
 
     BarrierWrapper(
         obj,
+        initial_f_calls,
         barrier_term,
         mu,
         oftype(obj.F, NaN),
@@ -229,7 +231,8 @@ barrier_method(
     precondprep,
 ) = m # use `m` as is
 
-struct BoxState{T,Tx} <: ZerothOrderState
+# The outer loop retains the previous x and f for its convergence tests.
+struct BoxState{T,Tx} <: AbstractOptimizerState
     x::Tx
     f_x::T
     x_previous::Tx
@@ -421,6 +424,13 @@ function optimize(
     t0 = time()
 
     outer_iterations = options.outer_iterations
+    outer_tolerances = (
+        x_abstol = options.outer_x_abstol,
+        x_reltol = options.outer_x_reltol,
+        f_abstol = options.outer_f_abstol,
+        f_reltol = options.outer_f_reltol,
+        g_abstol = options.outer_g_abstol,
+    )
     allow_outer_f_increases = options.allow_outer_f_increases
     show_trace, store_trace, extended_trace =
         options.show_trace, options.store_trace, options.extended_trace
@@ -461,7 +471,9 @@ function optimize(
         )
     end
 
-    dfbox = BarrierWrapper(df, zero(T), l, u)
+    # All barrier problems share the objective and its call budget for this solve.
+    initial_f_calls = NLSolversBase.f_calls(df)
+    dfbox = BarrierWrapper(df, zero(T), l, u, initial_f_calls)
     # Use the barrier-aware preconditioner to define
     # barrier-aware optimization method instance (precondition relevance)
     _optimizer = barrier_method(F.method, P, (P, x) -> F.precondprep(P, x, l, u, dfbox))
@@ -503,7 +515,7 @@ function optimize(
 
     # We add the barrier term to the objective function
     # Since this changes the objective of the inner optimizer, we have to reset its state
-    dfbox = BarrierWrapper(df, mu, l, u)
+    dfbox = BarrierWrapper(df, mu, l, u, initial_f_calls)
     reset!(_optimizer, state, dfbox, x)
 
     # Store current state
@@ -511,9 +523,9 @@ function optimize(
     f_x_previous = f_x
 
     results = optimize(dfbox, x, _optimizer, options, state)
+    last_inner = results
     stopped_by_callback = results.stopped_by.callback
     # TODO: Reset everything? Add upstream API for resetting call counters?
-    dfbox.obj.f_calls = 0
     if hasfield(typeof(dfbox.obj), :df_calls)
         dfbox.obj.df_calls = 0
     end
@@ -545,11 +557,7 @@ function optimize(
             f_x,
             f_x_previous,
             g,
-            options.outer_x_abstol,
-            options.outer_x_reltol,
-            options.outer_f_abstol,
-            options.outer_f_reltol,
-            options.outer_g_abstol,
+            outer_tolerances...,
         )
     converged =
         _x_converged ||
@@ -558,7 +566,8 @@ function optimize(
         stopped_by_callback
     _time = time()
     stopped_by_time_limit = _time - t0 > options.time_limit
-    stopped = stopped_by_time_limit
+    f_limit_reached = 0 < options.f_calls_limit <= NLSolversBase.f_calls(dfbox)
+    stopped = stopped_by_time_limit || f_limit_reached
 
     if f_increased && !allow_outer_f_increases
         @warn("f(x) increased: stopping optimization")
@@ -583,18 +592,19 @@ function optimize(
 
             # We need to update the barrier term of the objective function.
             # Since this changes the objective of the inner optimizer, we have to reset its state
-            dfbox = BarrierWrapper(df, mu, l, u)
+            dfbox = BarrierWrapper(df, mu, l, u, initial_f_calls)
             reset!(_optimizer, state, dfbox, x)
 
             # Store current state
             copyto!(x_previous, x)
             f_x_previous = f_x
 
-            resultsnew = optimize(dfbox, x, _optimizer, options, state)
-            stopped_by_callback = resultsnew.stopped_by.callback
-            append!(results, resultsnew)
+            last_inner = optimize(dfbox, x, _optimizer, options, state)
+            stopped_by_callback = last_inner.stopped_by.callback
+            # append! expects the calls made since the previous inner result.
+            last_inner.f_calls -= f_calls(results)
+            append!(results, last_inner)
             # TODO: Reset everything? Add upstream API for resetting call counters?
-            dfbox.obj.f_calls = 0
             if hasfield(typeof(dfbox.obj), :df_calls)
                 dfbox.obj.df_calls = 0
             end
@@ -626,42 +636,48 @@ function optimize(
                     f_x,
                     f_x_previous,
                     g,
-                    options.outer_x_abstol,
-                    options.outer_x_reltol,
-                    options.outer_f_abstol,
-                    options.outer_f_reltol,
-                    options.outer_g_abstol,
+                    outer_tolerances...,
                 )
             converged =
                 _x_converged ||
                 _f_converged ||
                 _g_converged ||
                 stopped_by_callback
+            f_limit_reached = 0 < options.f_calls_limit <= NLSolversBase.f_calls(dfbox)
             if f_increased && !allow_outer_f_increases
                 @warn("f(x) increased: stopping optimization")
                 break
             end
             _time = time()
             stopped_by_time_limit = _time - t0 > options.time_limit
-            stopped = stopped_by_time_limit
+            stopped = stopped_by_time_limit || f_limit_reached
         end
     end
 
+    # An initialization callback can stop the inner solver before it takes a step.
+    # Only the projected gradient can establish convergence at that point.
+    initial_callback = stopped_by_callback && iszero(iterations(last_inner))
     stopped_by = (
-        f_limit_reached = false,
+        f_limit_reached = f_limit_reached,
         g_limit_reached = false,
         h_limit_reached = false,
         time_limit = stopped_by_time_limit,
         callback = stopped_by_callback,
         f_increased = f_increased && !options.allow_f_increases,
         ls_failed = false,
-        iterations = results.stopped_by.iterations,
-        x_converged = _x_converged,
-        f_converged = _f_converged,
+        # An inner iteration cap can coincide with a budget stop before the outer cap.
+        iterations = f_limit_reached ? iteration == outer_iterations : results.stopped_by.iterations,
+        x_converged = !initial_callback && _x_converged,
+        f_converged = !initial_callback && _f_converged,
         g_converged = _g_converged,
         small_trustregion_radius = false,
     )
-    termination_code = _termination_code(df, g_residual(g), BoxState(x, f_x, x_previous, f_x_previous), stopped_by, options)
+    box_state = BoxState(x, f_x, x_previous, f_x_previous)
+    termination_code = if initial_callback && !_g_converged
+        TerminationCode.Callback
+    else
+        _termination_code(df, g_residual(g), box_state, stopped_by, outer_tolerances)
+    end
 
     return MultivariateOptimizationResults(
         F,
@@ -669,18 +685,18 @@ function optimize(
         x,
         f_x,
         iteration,
-        results.x_abstol,
-        results.x_reltol,
+        oftype(f_x, outer_tolerances.x_abstol),
+        oftype(f_x, outer_tolerances.x_reltol),
         x_abschange(x, x_previous),
         x_relchange(x, x_previous),
-        results.f_abstol,
-        results.f_reltol,
+        oftype(f_x, outer_tolerances.f_abstol),
+        oftype(f_x, outer_tolerances.f_reltol),
         f_abschange(f_x, f_x_previous),
         f_relchange(f_x, f_x_previous),
-        results.g_abstol,
+        oftype(f_x, outer_tolerances.g_abstol),
         g_residual(g),
         results.trace,
-        results.f_calls,
+        NLSolversBase.f_calls(dfbox),
         results.g_calls,
         results.jvp_calls,
         results.h_calls,

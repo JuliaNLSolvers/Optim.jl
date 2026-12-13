@@ -84,6 +84,141 @@
     @test Optim.minimum(results) == _objective.f(Optim.minimizer(results))
 
 
+    @testset "objective call budget across barrier problems (#1099)" begin
+        function solve_box(inner; limit = 0, passes = 5, stop_after = 0, start = 1.0, tolerances...)
+            calls = Ref(0)
+            function f(x)
+                calls[] += 1
+                return only(x)^2 / 2
+            end
+            g!(g, x) = copyto!(g, x)
+            x0 = [start]
+            obj = OnceDifferentiable(f, g!, x0)
+            NLSolversBase.value!(obj, x0)
+            calls[] = 0
+            checkpoints = Int[]
+            callback = _ -> begin
+                push!(checkpoints, calls[])
+                return length(checkpoints) == stop_after
+            end
+            options = Optim.Options(;
+                f_calls_limit = limit, outer_iterations = passes, iterations = 2,
+                callback, tolerances...,
+            )
+            method = Fminbox(inner; mu0 = 1.0, mufactor = 0.5)
+            result = optimize(obj, [-2.0], [2.0], x0, method, options)
+            @test Optim.f_calls(result) == calls[]
+            @test NLSolversBase.f_calls(obj) == 1 + calls[]
+            @test Optim.x_abstol(result) == options.outer_x_abstol
+            @test Optim.x_reltol(result) == options.outer_x_reltol
+            @test Optim.f_abstol(result) == options.outer_f_abstol
+            @test Optim.f_reltol(result) == options.outer_f_reltol
+            @test Optim.g_abstol(result) == options.outer_g_abstol
+            return result, checkpoints
+        end
+
+        descent = GradientDescent(;
+            alphaguess = LineSearches.InitialStatic(alpha = 0.5), linesearch = LineSearches.Static(),
+        )
+        simplex = NelderMead(;
+            initial_simplex = Optim.AffineSimplexer(; a = 1 / 16, b = 0.0),
+            parameters = Optim.FixedParameters(),
+        )
+        initial_callback, initial_checks = solve_box(simplex; stop_after = 1)
+        @test only(initial_checks) > 0
+        initial_tie, _ = solve_box(simplex; limit = only(initial_checks), stop_after = 1)
+        for result in (initial_callback, initial_tie)
+            @test Optim.termination_code(result) == Optim.TerminationCode.Callback
+            @test !Optim.x_converged(result)
+            @test !Optim.f_converged(result)
+            @test !Optim.converged(result)
+        end
+        stationary, _ = solve_box(simplex; limit = only(initial_checks), stop_after = 1, start = 0.0)
+        @test Optim.termination_code(stationary) == Optim.TerminationCode.GradientNorm
+        @test Optim.g_converged(stationary) && Optim.converged(stationary)
+        for limit in (0, typemax(Int))
+            result, _ = solve_box(descent; limit, passes = 1, stop_after = 2)
+            @test !Optim.iteration_limit_reached(result)
+            @test Optim.termination_code(result) == Optim.TerminationCode.Callback
+        end
+        # Stop at the same first step and vary which tolerance the outer problem meets.
+        _, first_step = solve_box(descent; stop_after = 2)
+        first_step_budget = last(first_step)
+        @test length(first_step) == 2
+        @test first_step_budget > 0
+        for (tolerances, expected) in (
+            ((g_abstol = 1.0,), Optim.TerminationCode.ObjectiveCalls),
+            ((outer_g_abstol = 1.0,), Optim.TerminationCode.GradientNorm),
+            ((outer_x_abstol = 0.5,), Optim.TerminationCode.SmallXChange),
+            ((outer_x_reltol = 1.0,), Optim.TerminationCode.SmallXChange),
+            ((outer_f_abstol = 0.5,), Optim.TerminationCode.SmallObjectiveChange),
+            ((outer_f_reltol = 2.0,), Optim.TerminationCode.SmallObjectiveChange),
+        )
+            result, checkpoints = solve_box(descent; limit = first_step_budget, tolerances...)
+            @test checkpoints == first_step
+            @test Optim.f_calls(result) == first_step_budget
+            @test Optim.iterations(result) == 1
+            @test Optim.termination_code(result) == expected
+            @test Optim.converged(result) == (expected != Optim.TerminationCode.ObjectiveCalls)
+        end
+        callback_tie, _ = solve_box(descent; limit = first_step_budget, stop_after = 2)
+        @test Optim.termination_code(callback_tie) == Optim.TerminationCode.Callback
+
+        for inner in (descent, simplex)
+            first_pass, first_checks = solve_box(inner; passes = 1)
+            two_passes, checks = solve_box(inner; passes = 2)
+            @test Optim.iterations(two_passes) == 2
+            # Each inner solve calls back at initialization, then after each completed step.
+            step = length(first_checks) + 2
+            @test 0 < Optim.f_calls(first_pass) < checks[step] < last(checks)
+            tied, _ = solve_box(inner; limit = checks[step], passes = 2)
+            @test Optim.iteration_limit_reached(tied)
+            @test Optim.termination_code(tied) == Optim.TerminationCode.Iterations
+            for (limit, passes, expected) in (
+                (Optim.f_calls(first_pass), 1, first_checks),
+                (checks[step], 2, checks[1:step]),
+                (checks[step] + 1, 2, checks),
+            )
+                result, actual = solve_box(inner; limit)
+                @test actual == expected
+                @test Optim.iterations(result) == passes
+                @test Optim.termination_code(result) == Optim.TerminationCode.ObjectiveCalls
+                @test !Optim.converged(result)
+            end
+        end
+
+        @testset "budget reached after the final inner callback" begin
+            calls = Ref(0)
+            function counted(x)
+                calls[] += 1
+                return only(x)^2 / 2
+            end
+            slope!(g, x) = copyto!(g, x)
+            lower, upper, x0 = [-2.0], [2.0], [1.0]
+            box = Fminbox(simplex; mu0 = 1.0)
+            checkpoints = Int[]
+            callback = _ -> begin
+                push!(checkpoints, calls[])
+                return false
+            end
+            first = optimize(counted, slope!, lower, upper, x0, box,
+                Optim.Options(iterations = 1, outer_iterations = 1, callback = callback))
+            # Nelder-Mead evaluates its final centroid, then Fminbox evaluates the bare objective.
+            budget = calls[]
+            @test last(checkpoints) < budget
+            @test Optim.f_calls(first) == budget
+
+            calls[] = 0
+            result = optimize(counted, lower, upper, x0, box, Optim.Options(iterations = 1, f_calls_limit = budget))
+            @test Optim.f_calls(result) == budget
+            @test calls[] > budget # finite differences also evaluate the function for the gradient
+            @test Optim.iterations(result) == 1
+            @test Optim.minimizer(result) == Optim.minimizer(first)
+            @test Optim.termination_code(result) == Optim.TerminationCode.ObjectiveCalls
+            @test !Optim.converged(result)
+        end
+    end
+
     # Warn when initial condition is not in the interior of the box
     initial_x = rand([-1, 1], N) * boxl
     @test_logs (
