@@ -52,6 +52,14 @@ state, and the next solve rebuilds it; the two therefore cannot drift apart. A
 rejected step restores the g and H this was built from and changes only delta, so
 it leaves the flag set, which is what saves the O(n³) decomposition.
 
+Above 32 variables a BLAS Hessian is reduced to a tridiagonal T = QᵀHQ first
+(`hessenberg!`), and `H_eigvecs` holds the eigenvectors W of T, so the eigenvectors
+of H are QW. The factorization keeps Q as Householder reflectors. The solve works
+in the coordinates of W and maps its step back with Q once (`basis_to_original!`),
+which skips forming QW: the back-transformation of all n eigenvectors costs as much
+as the reduction itself. On a small Hessian the reduction's overhead dominates, and
+`H_eigvecs` holds the eigenvectors of H directly.
+
 The rebuild is deferred to the solve rather than done at the write, so that a run
 converging at its starting point never decomposes at all. That matters beyond the
 work saved: `eigen` has no method for a `BigFloat` Hessian, and such a run is the
@@ -59,28 +67,88 @@ one case where `NewtonTrustRegion` still serves one (see issue #720).
 
 A Hessian with no eigenbasis gives an all-NaN cache, which the solve screens for.
 ==#
-struct TRSubproblemCache{Tg,TH}
+struct TRSubproblemCache{Tg,TH,TR}
     H_eigvals::Tg   # eigenvalues of H, ascending
-    H_eigvecs::TH   # the matching eigenvectors, as columns
-    qg::Tg          # H_eigvecs' * gr
+    H_eigvecs::TH   # the matching eigenvectors, as columns (of T when tridiagonal)
+    qg::Tg          # the gradient in that basis
+    reflectors::TH  # storage the reduction overwrites with the reflectors of Q
+    reduction::TR   # Ref to the latest reduction, or nothing without LAPACK
 end
 
-# The `Symmetric` wrapper is what puts the eigenvalues in ascending order, which
-# everything below relies on.
+# Up to this many variables LAPACK's per-call overhead outweighs its flops, which
+# decides the choices below between one call and several
+small_subproblem(n::Integer) = n <= 32
+
+tridiagonal_basis(::AbstractMatrix) = false
+tridiagonal_basis(vecs::StridedMatrix{<:LinearAlgebra.BlasReal}) = !small_subproblem(size(vecs, 1))
+tridiagonal_basis(cache::TRSubproblemCache) = tridiagonal_basis(cache.H_eigvecs)
+
+function TRSubproblemCache(H_eigvals::AbstractVector, H_eigvecs::AbstractMatrix, qg::AbstractVector)
+    m = tridiagonal_basis(H_eigvecs) ? size(H_eigvecs, 1) : 0
+    reflectors = similar(H_eigvecs, m, m)
+    return TRSubproblemCache(H_eigvals, H_eigvecs, qg, reflectors, initial_reduction(reflectors))
+end
+
+# The field holds a reduction for every size, so the cache's type does not depend on
+# n. A 1×1 reduction fixes that type, as LAPACK rejects a 0×0 one on Julia 1.10.
+initial_reduction(::AbstractMatrix) = nothing
+initial_reduction(A::StridedMatrix{<:LinearAlgebra.BlasReal}) =
+    Ref(LinearAlgebra.hessenberg!(Symmetric(fill!(similar(A, 1, 1), 0))))
+
+# The eigendecomposition of Symmetric(vecs), eigenvalues ascending, with the
+# eigenvectors written over vecs. LAPACK's divide and conquer routine works in
+# place, and on the small matrices this serves it is several times faster than the
+# multiple relatively robust representations `eigen` uses.
+function symmetric_eigen!(
+    vals::StridedVector{T},
+    vecs::StridedMatrix{T},
+) where {T<:LinearAlgebra.BlasReal}
+    copyto!(vals, first(LinearAlgebra.LAPACK.syevd!('V', 'U', vecs)))
+    return nothing
+end
+function symmetric_eigen!(vals::AbstractVector, vecs::AbstractMatrix)
+    E = eigen(Symmetric(vecs))
+    copyto!(vals, E.values)
+    copyto!(vecs, E.vectors)
+    return nothing
+end
+
 function refresh!(cache::TRSubproblemCache, gr::AbstractVector, H::AbstractMatrix)
-    Hsym = Symmetric(H)
-    if all(isfinite, Hsym)
-        H_eig = eigen(Hsym)
-        copyto!(cache.H_eigvals, H_eig.values)
-        copyto!(cache.H_eigvecs, H_eig.vectors)
-        mul!(cache.qg, cache.H_eigvecs', gr)
-    else
+    if !all(isfinite, Symmetric(H))
         # `eigen` throws on a non-finite H, and a stale basis must not survive
         fill!(cache.H_eigvals, NaN)
         fill!(cache.H_eigvecs, NaN)
         fill!(cache.qg, NaN)
+    elseif tridiagonal_basis(cache)
+        F = LinearAlgebra.hessenberg!(Symmetric(copyto!(cache.reflectors, H)))
+        E = try
+            LinearAlgebra.eigen!(F.H)
+        catch err
+            err isa LinearAlgebra.LAPACKException || rethrow()
+            # MRRR fails on some tridiagonals, and the attempt overwrites F.H.
+            # LAPACK's dense driver falls back to bisection and inverse iteration.
+            F = LinearAlgebra.hessenberg!(Symmetric(copyto!(cache.reflectors, H)))
+            eigen(Symmetric(Matrix(F.H)))
+        end
+        cache.reduction[] = F
+        copyto!(cache.H_eigvals, E.values)
+        copyto!(cache.H_eigvecs, E.vectors)
+        # qg = Wᵀ(Qᵀgr), with the spent eigenvalue vector as the workspace
+        Qtg = LinearAlgebra.lmul!(F.Q', copyto!(E.values, gr))
+        mul!(cache.qg, cache.H_eigvecs', Qtg)
+    else
+        symmetric_eigen!(cache.H_eigvals, copyto!(cache.H_eigvecs, H))
+        mul!(cache.qg, cache.H_eigvecs', gr)
     end
     return cache
+end
+
+# A step formed from the columns of H_eigvecs, in the original coordinates
+function basis_to_original!(cache::TRSubproblemCache, s::AbstractVector)
+    if tridiagonal_basis(cache)
+        LinearAlgebra.lmul!(cache.reduction[].Q, s)
+    end
+    return s
 end
 
 # Equation 4.38 in N&W (2006)
@@ -250,6 +318,7 @@ function solve_tr_subproblem!(
             # gr = Q*qg, so the Cauchy point costs one matrix-vector product
             mul!(s, H_eigvecs, qg)
             rmul!(s, -delta / gr_norm)
+            basis_to_original!(spec, s)
             return -delta * gr_norm, false, gr_norm / delta, false, true
         end
     end
@@ -425,6 +494,7 @@ function solve_tr_subproblem!(
         end
     end
 
+    basis_to_original!(spec, s)
     return m, interior, lambda, hard_case, reached_solution
 end
 

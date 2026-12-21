@@ -455,15 +455,132 @@ tr_cache(gr, H) =
     end
 
     @testset "the subproblem solve stays inferable" begin
-        for T in (Float64, Float32)
-            gr = randn(T, 4)
-            H = Matrix(Symmetric(randn(T, 4, 4)))
+        for T in (Float64, Float32), n in (4, 40)
+            gr = randn(T, n)
+            H = Matrix(Symmetric(randn(T, n, n)))
             s = similar(gr)
             spec = tr_cache(gr, H)
             @test (@inferred Optim.solve_tr_subproblem!(spec, one(T), s)) isa
                   Tuple{T,Bool,T,Bool,Bool}
             @test (@inferred Optim.solve_tr_subproblem!(gr, H, one(T), s)) isa
                   Tuple{T,Bool,T,Bool,Bool}
+        end
+    end
+
+    @testset "eigendecompositions in place up to 32 variables" begin
+        rng = StableRNG(1732)
+        for T in (Float64, Float32), n in (1, 2, 8, 32)
+            A = randn(rng, T, n, n)
+            H = A + A'
+            vals, vecs = similar(H, n), copy(H)
+            @test !Optim.tridiagonal_basis(vecs)
+            Optim.symmetric_eigen!(vals, vecs)
+            @test issorted(vals)
+            @test vals ≈ eigvals(Symmetric(H))
+            @test vecs' * vecs ≈ Matrix{T}(I, n, n)
+            @test vecs * Diagonal(vals) * vecs' ≈ H
+        end
+    end
+
+    @testset "above 32 variables the basis comes from a tridiagonal reduction" begin
+        # H_eigvecs holds the eigenvectors W of T = QᵀHQ and `basis_to_original!`
+        # applies Q, so the eigenvectors of H are QW
+        rng = StableRNG(1733)
+        for T in (Float64, Float32), n in (33, 40, 64)
+            A = randn(rng, T, n, n)
+            H = A + A'
+            gr = randn(rng, T, n)
+            cache = tr_cache(gr, H)
+            @test Optim.tridiagonal_basis(cache)
+            (; H_eigvals, H_eigvecs, qg) = cache
+            @test issorted(H_eigvals)
+            @test H_eigvals ≈ eigvals(Symmetric(H))
+            @test Optim.basis_to_original!(cache, H_eigvecs * qg) ≈ gr
+            v = randn(rng, T, n)
+            x = Optim.basis_to_original!(cache, H_eigvecs * v)
+            @test norm(x) ≈ norm(v)
+            @test H * x ≈ Optim.basis_to_original!(cache, H_eigvecs * (H_eigvals .* v))
+        end
+    end
+
+    @testset "subproblems above 32 variables" begin
+        # The solve has to beat random steps of length at most delta in model value
+        function probe_failures(gr, H, delta, s, λ, rng)
+            T = eltype(gr)
+            model(x) = dot(gr, x) + dot(x, H, x) / 2
+            slack =
+                abs(λ) * delta^2 * cbrt(eps(T)) +
+                sqrt(eps(T)) * max(opnorm(H), norm(gr)) * delta
+            bad = 0
+            for _ = 1:20
+                b = randn(rng, T, length(gr))
+                b .*= delta / norm(b)
+                bad += model(s) > model(b) + slack
+                b .*= rand(rng, T)
+                bad += model(s) > model(b) + slack
+            end
+            return bad
+        end
+
+        rng = StableRNG(1734)
+        for T in (Float64, Float32), n in (33, 64), _ = 1:3
+            Q = Matrix(qr(randn(rng, n, n)).Q)
+            A = randn(rng, n, n)
+            # 2x2 blocks: every eigenvalue is ±sqrt(13), repeated
+            B = zeros(n, n)
+            for i = 1:2:(n-1)
+                B[i, i], B[i, i+1], B[i+1, i], B[i+1, i+1] = -2, 3, 3, 2
+            end
+            isodd(n) && (B[n, n] = 1)
+            # bottom eigenvector almost orthogonal to the gradient
+            nearhard_ev = sort(randn(rng, n))
+            nearhard_ev[1] = -2
+            nearhard_gr = randn(rng, n)
+            nearhard_gr .-=
+                dot(Q[:, 1], nearhard_gr) .* Q[:, 1] .* (1 - 10.0^(-rand(rng, 4:12)))
+            hard_H = Q * Diagonal([-2; ones(n - 1)]) * Q'
+            hard_gr = Q * [0; randn(rng, n - 1) / 10]
+            cases = (
+                (:indefinite, randn(rng, n), A + A', 1.0),
+                (:posdef, randn(rng, n), Q * Diagonal(exp.(range(0, log(1e3), length = n))) * Q', 2 * rand(rng)),
+                (:nearhard, nearhard_gr, Q * Diagonal(nearhard_ev) * Q', 1.0),
+                (:small, 1e-6 * randn(rng, n), 1e-6 * (A + A'), 1.0),
+                (:large, 1e6 * randn(rng, n), 1e6 * (A + A'), 1.0),
+                (:blocks, randn(rng, n), B, 1.0),
+                (:hard, hard_gr, hard_H, 1.0),
+                (:zero, randn(rng, n), zeros(n, n), 2.0),
+            )
+            for (kind, g64, H64, delta64) in cases
+                gr, H, delta = T.(g64), T.((H64 + H64') / 2), T(delta64)
+                s = fill(T(NaN), n)
+                m, interior, λ, hard_case, reached = Optim.solve_tr_subproblem!(gr, H, delta, s)
+                @test all(isfinite, s)
+                @test norm(s) <= delta * (1 + cbrt(eps(T)))
+                @test probe_failures(gr, H, delta, s, λ, rng) == 0
+                if kind in (:indefinite, :posdef, :small, :large, :blocks)
+                    @test !hard_case
+                    @test (H + λ * I) * s ≈ -gr rtol = T == Float64 ? 1e-8 : 1e-3
+                elseif kind === :hard
+                    @test hard_case
+                    @test norm(s) ≈ delta
+                elseif kind === :zero
+                    @test s ≈ -delta * gr / norm(gr)
+                end
+            end
+        end
+
+        # LAPACK's MRRR throws on some of these tridiagonals, which sends `refresh!`
+        # to the dense driver. How many depends on the LAPACK build.
+        for n in (33, 40, 64, 100), _ = 1:12
+            A = randn(rng, n, n)
+            H = Float32.(1e6 * (A + A'))
+            gr = Float32.(1e6 * randn(rng, n))
+            s = fill(NaN32, n)
+            m, interior, λ, hard_case, reached = Optim.solve_tr_subproblem!(gr, H, 1.0f0, s)
+            @test all(isfinite, s)
+            @test norm(s) <= 1 + cbrt(eps(Float32))
+            @test probe_failures(gr, H, 1.0f0, s, λ, rng) == 0
+            @test (H + λ * I) * s ≈ -gr rtol = 1e-3
         end
     end
 
