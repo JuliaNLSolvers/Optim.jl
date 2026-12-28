@@ -172,6 +172,12 @@ Fminbox implements a primal barrier method for optimization with simple
 bounds (or box constraints). A description of an approach very close to
 the one implemented here can be found in section 19.6 of Nocedal and Wright
  (sec. 19.6, 2006).
+
+A finite initial coordinate on a one-sided bound moves into the interior by
+`max(1, abs(bound)) / 100`, limited by the working precision's finite range.
+If the working precision has no finite interior point, Fminbox throws an
+`ArgumentError`.
+
 ## References
  - Wright, S. J. and J. Nocedal (1999), Numerical optimization. Springer Science 35.67-68: 7.
 """
@@ -408,6 +414,20 @@ function optimize(
     optimize(f, g, Fill(T(l), size(x0)...), T.(u), x0, opt; inplace, autodiff)
 end
 
+function _fminbox_step_above(lower)
+    step = max(one(lower), abs(lower)) / oftype(lower, 100)
+    x = lower + step
+    if isinf(x)
+        x = floatmax(typeof(lower))
+    elseif x == lower
+        x = nextfloat(lower)
+    end
+    if !(lower < x && isfinite(x))
+        throw(ArgumentError("No representable finite interior point for the one-sided bound."))
+    end
+    return x
+end
+
 function optimize(
     df::OnceDifferentiable,
     l::AbstractArray,
@@ -440,12 +460,18 @@ function optimize(
         thisu = u[i]
 
         if thisx == thisl
-            thisx = T(99) / 100 * thisl + T(1) / 100 * thisu
-            x[i] = thisx
+            x[i] = if isfinite(thisx) && thisu == Inf
+                _fminbox_step_above(thisx)
+            else
+                T(99) / 100 * thisl + T(1) / 100 * thisu
+            end
             push!(boundaryidx, i)
         elseif thisx == thisu
-            thisx = T(1) / 100 * thisl + T(99) / 100 * thisu
-            x[i] = thisx
+            x[i] = if isfinite(thisx) && thisl == -Inf
+                -_fminbox_step_above(-thisx)
+            else
+                T(1) / 100 * thisl + T(99) / 100 * thisu
+            end
             push!(boundaryidx, i)
         elseif thisx < thisl || thisx > thisu
             throw(
