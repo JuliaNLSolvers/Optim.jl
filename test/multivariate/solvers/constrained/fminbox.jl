@@ -211,6 +211,51 @@
     end
 end
 
+@testset "Fminbox boundary starts ($T)" for T in (Float32, Float64)
+    options = Optim.Options(g_abstol = T(1e-5), outer_g_abstol = T(1e-5))
+    method = Fminbox(GradientDescent(); mu0 = T(NaN), mufactor = T(0.001))
+    cases = (
+        (0, Inf, 0, 1, 0.01, -1),
+        (-Inf, 0, 0, -1, -0.01, 1),
+        (10, Inf, 10, 11, 10.1, 9),
+        (-Inf, -10, -10, -11, -10.1, -9),
+        (2, 6, 2, 4, 2.04, 1),
+        (2, 6, 6, 4, 5.96, 7),
+    )
+    @testset "[$lower, $upper] from $start" for (lower, upper, start, target, interior, outside) in cases
+        objective_points = T[]
+        gradient_points = T[]
+        f = x -> begin
+            push!(objective_points, only(x))
+            value = abs2(only(x) - T(target))
+            @test isfinite(only(x)) && isfinite(value)
+            return value
+        end
+        g! = (g, x) -> begin
+            push!(gradient_points, only(x))
+            g[1] = 2 * (only(x) - T(target))
+            @test isfinite(only(x)) && isfinite(g[1])
+            return g
+        end
+
+        result = @test_logs (:warn, r"Moving elements to the interior") optimize(
+            f, g!, T[lower], T[upper], T[start], method, options,
+        )
+        @test first(objective_points) ≈ T(interior) rtol = 2 * eps(T)
+        @test first(gradient_points) ≈ T(interior) rtol = 2 * eps(T)
+        @test only(Optim.minimizer(result)) ≈ T(target) atol = T(1e-4) rtol = 0
+
+        empty!(objective_points)
+        empty!(gradient_points)
+        @test_throws ArgumentError optimize(f, g!, T[lower], T[upper], T[outside], method, options)
+        @test isempty(objective_points) && isempty(gradient_points)
+    end
+
+    largest = floatmax(T)
+    @test Optim._fminbox_step_above(prevfloat(largest)) == largest
+    @test_throws ArgumentError Optim._fminbox_step_above(largest)
+end
+
 @testset "#631" begin
     # Fminbox evaluates outside the box #861
     # https://github.com/JuliaNLSolvers/Optim.jl/issues/861
