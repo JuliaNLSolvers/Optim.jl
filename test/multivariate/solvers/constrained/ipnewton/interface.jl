@@ -167,3 +167,56 @@ end
     # was a hang of many minutes. A generous bound still flags a regression.
     @test elapsed < 60
 end
+
+@testset "zero-step line search is not convergence" begin
+    objective(x) = sum(abs2, x)
+    function objective_gradient!(g, x)
+        g[1] = 2x[1]
+        return g
+    end
+    function objective_hessian!(H, x)
+        H[1, 1] = 2
+        return H
+    end
+
+    function run_equality(rhs)
+        function c!(c, x)
+            c[1] = x[1]^2 - rhs
+            return c
+        end
+        function jacobian!(J, x)
+            J[1, 1] = 2x[1]
+            return J
+        end
+        function hessian!(H, x, λ)
+            H[1, 1] += 2λ[1]
+            return H
+        end
+        x0 = [0.25]
+        df = TwiceDifferentiable(objective, objective_gradient!, objective_hessian!, x0)
+        dfc = TwiceDifferentiableConstraints(
+            c!,
+            jacobian!,
+            hessian!,
+            [-Inf],
+            [Inf],
+            [0.0],
+            [0.0],
+        )
+        res = optimize(df, dfc, x0, IPNewton())
+        c = c!(zeros(1), res.minimizer)
+        return res, c[1]
+    end
+
+    feasible_res, feasible_c = run_equality(1.0)
+    @test Optim.converged(feasible_res)
+    @test !feasible_res.stopped_by.ls_failed
+    @test abs(feasible_c) < 1e-8
+    @test feasible_res.minimizer[1] ≈ 1 atol = 1e-6
+
+    infeasible_res, infeasible_c = run_equality(-1.0)
+    @test !Optim.converged(infeasible_res)
+    @test infeasible_res.stopped_by.ls_failed
+    @test Optim.termination_code(infeasible_res) == Optim.TerminationCode.FailedLinesearch
+    @test abs(infeasible_c) > 0.5
+end

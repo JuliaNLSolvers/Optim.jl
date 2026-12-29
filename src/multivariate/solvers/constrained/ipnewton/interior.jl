@@ -271,6 +271,7 @@ function optimize(
     stopped, stopped_by_time_limit = false, false
     f_limit_reached, g_limit_reached, h_limit_reached = false, false, false
     x_converged, f_converged, f_increased, counter_f_tol = false, false, false, 0
+    ls_failed = false
 
     g_converged, stopped = initial_convergence(d, state, method, x0, options)
     converged = g_converged
@@ -295,11 +296,8 @@ function optimize(
         # - `state.f`: Objective function value of the current state, ie. `d(state.x)`
         # - `state.g_x` (if available): Gradient of the objective function at the current state, i.e. `gradient(d, state.x)`
         # - `state.H_x` (if available): Hessian of the objective function at the current state, i.e. `hessian(d, state.x)` 
-        fail = update_state!(d, constraints, state, method, options)
-        if fail
-            # `fail = true` e.g. if it's forced by something in update! to stop (eg dx_dg == 0.0 in BFGS or linesearch errors)
-            break
-        end
+        ls_failed = update_state!(d, constraints, state, method, options)
+        ls_failed && break
 
         # Update function value, gradient and Hessian matrix (skipped by some methods that already update those in `update_state!`)
         # TODO: Already perform in `update_state!`?
@@ -354,7 +352,11 @@ function optimize(
     # in variables besides the option settings
     T = typeof(options.f_reltol)
     f_incr_pick = f_increased && !options.allow_f_increases
-    termination_code = TerminationCode.NotImplemented
+    termination_code = if ls_failed
+        TerminationCode.FailedLinesearch
+    else
+        TerminationCode.NotImplemented
+    end
     return MultivariateOptimizationResults(
         method,
         x0,
@@ -379,7 +381,7 @@ function optimize(
         NLSolversBase.hvp_calls(d),
         options.time_limit,
         _time - t0,
-        (;x_converged, f_converged, g_converged,f_increased, iterations = iteration == options.iterations, ls_failed=false,),
+        (;x_converged, f_converged, g_converged,f_increased, iterations = iteration == options.iterations, ls_failed,),
         termination_code,
     )
 end

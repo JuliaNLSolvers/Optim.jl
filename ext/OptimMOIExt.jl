@@ -380,7 +380,6 @@ function MOI.optimize!(model::Optimizer{T}) where {T}
                     return J
                 end
                 function con_hessian!(H, x, λ)
-                    fill!(H, zero(T))
                     MOI.eval_hessian_lagrangian(evaluator, H_nzval, x, zero(T), λ)
                     sym_sparse_to_dense!(H, hessian_structure, H_nzval)
                     return H
@@ -407,8 +406,8 @@ function MOI.optimize!(model::Optimizer{T}) where {T}
         end
     end
     primal_status = MOI.UNKNOWN_RESULT_STATUS
-    if Optim.converged(results)
-        x = Optim.minimizer(results)
+    x = Optim.minimizer(results)
+    if (Optim.converged(results) || _ipnewton_linesearch_failed(results)) && all(isfinite, x)
         feasible = !has_bounds || all(eachindex(x)) do i
             _in_bounds(x[i], model.variables.lower[i], model.variables.upper[i], feasibility_tol)
         end
@@ -429,19 +428,28 @@ end
 
 _in_bounds(x, lower, upper, tol) = isfinite(x) && lower - tol <= x <= upper + tol
 
+_ipnewton_linesearch_failed(results) =
+    results !== nothing && results.method isa IPNewton &&
+    Optim.termination_code(results) == Optim.TerminationCode.FailedLinesearch
+
 function MOI.get(model::Optimizer, ::MOI.TerminationStatus)
     if model.results === nothing
         return MOI.OPTIMIZE_NOT_CALLED
-    elseif model.primal_status == MOI.FEASIBLE_POINT
-        return MOI.LOCALLY_SOLVED
     elseif model.primal_status == MOI.INFEASIBLE_POINT
         return MOI.LOCALLY_INFEASIBLE
+    elseif _ipnewton_linesearch_failed(model.results)
+        return MOI.SLOW_PROGRESS
+    elseif model.primal_status == MOI.FEASIBLE_POINT
+        return MOI.LOCALLY_SOLVED
     else
         return MOI.OTHER_ERROR
     end
 end
 
 function MOI.get(model::Optimizer, ::MOI.RawStatusString)
+    if _ipnewton_linesearch_failed(model.results)
+        return string(Optim.termination_code(model.results))
+    end
     return summary(model.results)
 end
 
