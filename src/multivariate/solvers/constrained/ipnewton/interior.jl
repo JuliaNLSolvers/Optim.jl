@@ -436,11 +436,12 @@ function initialize_μ_λ!(
     Pperpg = gf - JE' * (Cc \ (JE * gf))   # in the nullspace of JE
     # Set μ
     JI = jacobianI(state, bounds)
+    σ = sigma(bounds)
     if μ0 == :auto
         # Calculate projections of the Lagrangian's gradient, and
         # possibly hessian, along (∇f)_⟂
         Dperp = dot(Pperpg, Pperpg)
-        σ, s = sigma(bounds), slack(state)
+        s = slack(state)
         σdivs = σ ./ s
         Δg = JI' * σdivs
         PperpΔg = Δg - JE' * (Cc \ (JE * Δg))
@@ -466,7 +467,7 @@ function initialize_μ_λ!(
     @. state.bstate.λc = μ / state.bstate.slack_c
     # Calculate λE
     λI = lambdaI(state)
-    ∇bI = gf - JI' * λI
+    ∇bI = gf - JI' * (σ .* λI)
     #    qrregularize!(QRF)  # in case of any 0 eigenvalues
     λE = Cc \ (JE * ∇bI) + (cbar(bounds) - cE(state, bounds)) / μ
     k = unpack_vec!(state.bstate.λxE, λE, 0)
