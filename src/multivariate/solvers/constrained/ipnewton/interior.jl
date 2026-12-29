@@ -207,10 +207,8 @@ ls_update!(
 ) = ls_update!(out, base, step, αs[1]) # (αs...,))
 
 function initial_convergence(d, state, method::ConstrainedOptimizer, x0, options)
-    # TODO: Make sure state.bgrad has been evaluated at x0
-    # state.bgrad normally comes from constraints.c!(..., x0) in initial_state
     stopped = !isfinite(state.f_x) || any(!isfinite, state.g_x)
-    norm(state.g_x, Inf) + norm(state.bgrad, Inf) < options.g_abstol, stopped
+    g_residual(state) <= options.g_abstol, stopped
 end
 
 function optimize(
