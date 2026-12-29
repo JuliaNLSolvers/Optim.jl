@@ -229,13 +229,6 @@ barrier_method(
     precondprep,
 ) = m # use `m` as is
 
-struct BoxState{T,Tx} <: ZerothOrderState
-    x::Tx
-    f_x::T
-    x_previous::Tx
-    f_x_previous::T
-end
-
 # Attempt to compute a reasonable default mu: at the starting
 # position, the gradient of the input function should dominate the
 # gradient of the barrier. 
@@ -537,7 +530,8 @@ function optimize(
     end
 
     # Test for convergence
-    g = x .- clamp.(x .- g_x, l, u)
+    # Evaluate the projected displacement without subtracting a small step from x.
+    g = clamp.(g_x, x .- u, x .- l)
     _x_converged, _f_converged, _g_converged, f_increased =
         assess_convergence(
             x,
@@ -618,7 +612,7 @@ function optimize(
             end
 
             # Test for convergence
-            g .= x .- clamp.(x .- g_x, l, u)
+            g .= clamp.(g_x, x .- u, x .- l)
             _x_converged, _f_converged, _g_converged, f_increased =
                 assess_convergence(
                     x,
@@ -647,6 +641,14 @@ function optimize(
         end
     end
 
+    dx = x_abschange(x, x_previous)
+    df_abs = f_abschange(f_x, f_x_previous)
+    if results.stopped_by.ls_failed
+        # Unchanged x or f after a failed search cannot certify convergence.
+        _x_converged &= !iszero(dx)
+        _f_converged &= f_x < f_x_previous
+    end
+
     stopped_by = (
         f_limit_reached = false,
         g_limit_reached = false,
@@ -654,14 +656,24 @@ function optimize(
         time_limit = stopped_by_time_limit,
         callback = stopped_by_callback,
         f_increased = f_increased && !options.allow_f_increases,
-        ls_failed = false,
+        ls_failed = results.stopped_by.ls_failed && !(_x_converged || _f_converged || _g_converged),
         iterations = results.stopped_by.iterations,
         x_converged = _x_converged,
         f_converged = _f_converged,
         g_converged = _g_converged,
         small_trustregion_radius = false,
     )
-    termination_code = _termination_code(df, g_residual(g), BoxState(x, f_x, x_previous, f_x_previous), stopped_by, options)
+    termination_code = if _g_converged
+        TerminationCode.GradientNorm
+    elseif stopped_by.ls_failed
+        TerminationCode.FailedLinesearch
+    elseif _x_converged
+        iszero(dx) ? TerminationCode.NoXChange : TerminationCode.SmallXChange
+    elseif _f_converged
+        iszero(df_abs) ? TerminationCode.NoObjectiveChange : TerminationCode.SmallObjectiveChange
+    else
+        _nonconvergence_code((; f_x), stopped_by)
+    end
 
     return MultivariateOptimizationResults(
         F,
@@ -669,15 +681,15 @@ function optimize(
         x,
         f_x,
         iteration,
-        results.x_abstol,
-        results.x_reltol,
-        x_abschange(x, x_previous),
+        oftype(results.x_abstol, options.outer_x_abstol),
+        oftype(results.x_reltol, options.outer_x_reltol),
+        dx,
         x_relchange(x, x_previous),
-        results.f_abstol,
-        results.f_reltol,
-        f_abschange(f_x, f_x_previous),
+        oftype(results.f_abstol, options.outer_f_abstol),
+        oftype(results.f_reltol, options.outer_f_reltol),
+        df_abs,
         f_relchange(f_x, f_x_previous),
-        results.g_abstol,
+        oftype(results.g_abstol, options.outer_g_abstol),
         g_residual(g),
         results.trace,
         results.f_calls,

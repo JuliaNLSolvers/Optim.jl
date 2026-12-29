@@ -1,3 +1,5 @@
+import LinearAlgebra: Symmetric, eigmin
+
 @testset "Fminbox" begin
     # Quadratic objective function
     # For (A*x-b)^2/2
@@ -42,22 +44,61 @@
             opt_x = Optim.minimizer(results)
             @test norm(g) < 1e-4
             if any(t -> abs(t) > boxl, opt_x)
-                return _objective
+                return _objective, A, b
             end
         end
         nothing
     end
-    _objective = find_outbox(N, boxl)
+    _objective, A, b = find_outbox(N, boxl)
     # fminbox
     l = fill(-boxl, N)
     u = fill(boxl, N)
     initial_x = (rand(N) .- 0.5) .* boxl
-    for _optimizer in (ConjugateGradient(), GradientDescent(), LBFGS(), BFGS())
-        debug_printing && printstyled("Solver: ", summary(_optimizer), "\n", color = :green)
-        results = optimize(_objective, l, u, initial_x, Fminbox(_optimizer))
-        @test Optim.converged(results)
-        test_summary(results, "Fminbox with $(summary(_optimizer))")
+    for (method, default_gd) in (
+            (Fminbox(ConjugateGradient()), false),
+            (Fminbox(GradientDescent()), true),
+            (Fminbox(GradientDescent(); mufactor = 0.01), false),
+            (Fminbox(LBFGS()), false),
+            (Fminbox(BFGS()), false),
+        )
+        debug_printing && printstyled("Solver: ", summary(method.method), "\n", color = :green)
+        results = optimize(_objective, l, u, initial_x, method)
+        test_summary(results, "Fminbox with $(summary(method.method))")
         opt_x = Optim.minimizer(results)
+        if default_gd
+            # The default schedule can exhaust the line search at the objective's rounding floor.
+            @test Optim.converged(results) ||
+                (
+                Optim.termination_code(results) == Optim.TerminationCode.FailedLinesearch &&
+                    Optim.g_residual(results) > Optim.g_abstol(results)
+            )
+
+            setprecision(256) do
+                # Infer a candidate active set, then certify it independently with the KKT conditions.
+                H, rhs = BigFloat.(A)' * BigFloat.(A), BigFloat.(A)' * BigFloat.(b)
+                trial = opt_x - (H * opt_x - rhs)
+                active = findall(t -> abs(t) >= boxl, trial)
+                free = setdiff(1:N, active)
+                reference = clamp.(trial, -boxl, boxl)
+                reference[free] = H[free, free] \ (rhs[free] - H[free, active] * reference[active])
+                gradient = H * reference - rhs
+                @test all(-boxl .<= reference .<= boxl)
+                @test all(reference[active] .* gradient[active] .<= 0)
+                @test norm(gradient[free], Inf) < big"1e-70"
+
+                displacement = BigFloat.(opt_x) - reference
+                gap = dot(gradient, displacement) + dot(displacement, H * displacement) / 2
+                optimum = dot(reference, H * reference) / 2 - dot(rhs, reference)
+                # The budget is on the objective scale of the eight-variable quadratic.
+                objective_budget = 256 * eps(Float64(abs(optimum)))
+                curvature = eigmin(Symmetric(A'A))
+                @test all(l .<= opt_x .<= u)
+                @test 0 <= gap <= objective_budget
+                @test norm(displacement, Inf) <= sqrt(2 * objective_budget / curvature)
+            end
+        else
+            @test Optim.converged(results)
+        end
         NLSolversBase.gradient!(_objective, opt_x)
         g = NLSolversBase.gradient(_objective)
         # check first-order constrained optimality conditions
@@ -229,4 +270,100 @@ end
 
 @testset "#865" begin
     optimize(x -> sum(x), [0.0, 0.0], [2.0, 2.0], [1.0, 1.0], Fminbox(NelderMead()))
+end
+
+struct FminboxFailingSearch end
+
+function (::FminboxFailingSearch)(args...)
+    throw(LineSearches.LineSearchException("forced failure", 0.0))
+end
+
+@testset "Fminbox final line search failure" begin
+    method = Fminbox(LBFGS(; linesearch = FminboxFailingSearch()); mu0 = 0.25)
+    function linear_gradient!(G, x)
+        G .= (1, 0)
+        return nothing
+    end
+    for (offset, inert) in ((0.0, 0.0), (1.0e20, 0.0), (0.0, 1.0e9), (0.0f0, 0.0f0))
+        T = typeof(inert)
+        l, u, x0 = T[0, inert - 1], T[1, inert + 1], T[0.25, inert]
+        f(x) = offset + x[1]
+        options = Optim.Options(; g_abstol = 0.3, outer_x_reltol = 0.01, outer_f_reltol = 0.01)
+        result = optimize(f, linear_gradient!, l, u, x0, method, options)
+        @test Optim.minimizer(result) == x0
+        @test Optim.g_residual(result) == 0.25
+        @test Optim.g_abstol(result) === T(options.outer_g_abstol)
+        @test !Optim.x_converged(result) && !Optim.f_converged(result) && !Optim.g_converged(result)
+        @test Optim.termination_code(result) == Optim.TerminationCode.FailedLinesearch
+        @test !Optim.converged(result)
+
+        result = optimize(f, linear_gradient!, l, u, x0, method, Optim.Options(; outer_g_abstol = 0.3))
+        @test Optim.termination_code(result) == Optim.TerminationCode.GradientNorm
+        @test Optim.g_converged(result) && Optim.converged(result)
+        @test Optim.g_abstol(result) === T(0.3)
+    end
+
+    # Subtracting the step from x would round it away.
+    offset = 1.0e16
+    result = optimize(
+        x -> x[1] - offset, linear_gradient!, [offset - 4, -1.0], [offset + 4, 1.0],
+        [offset, 0.0], method,
+    )
+    @test Optim.g_residual(result) == 1.0
+    @test Optim.termination_code(result) == Optim.TerminationCode.FailedLinesearch
+    @test !Optim.converged(result)
+
+    l, u = [-2.0], [2.0]
+    x0 = [0.125]
+    f_stationary(x) = 1 + abs2(x[1] - x0[1])
+    g_stationary!(G, x) = (G[1] = 2 * (x[1] - x0[1]))
+    result = optimize(f_stationary, g_stationary!, l, u, x0, method)
+    @test iszero(Optim.g_residual(result))
+    @test Optim.termination_code(result) == Optim.TerminationCode.GradientNorm
+    @test Optim.g_converged(result) && Optim.converged(result)
+
+    x_near_upper = [prevfloat(2.0)]
+    f_blocked(x) = -x[1]
+    g_blocked!(G, x) = (G[1] = -1.0)
+    result = optimize(f_blocked, g_blocked!, l, u, x_near_upper, method)
+    @test Optim.minimizer(result) == x_near_upper
+    @test Optim.g_residual(result) == u[1] - x_near_upper[1]
+    @test Optim.termination_code(result) == Optim.TerminationCode.GradientNorm
+    @test Optim.g_converged(result) && Optim.converged(result)
+end
+
+@testset "Fminbox reports outer convergence tolerances" begin
+    f(x) = abs2(x[1])
+    g!(G, x) = (G[1] = 2 * x[1])
+    method = Fminbox(
+        BFGS(;
+            linesearch = LineSearches.Static(),
+            alphaguess = LineSearches.InitialStatic(; alpha = 0.125)
+        ); mu0 = 0.0
+    )
+    for (outer, reason) in (
+            ((; outer_g_abstol = 2.0), Optim.TerminationCode.GradientNorm),
+            ((; outer_x_abstol = 0.3), Optim.TerminationCode.SmallXChange),
+            ((; outer_f_abstol = 0.5), Optim.TerminationCode.SmallObjectiveChange),
+            ((;), Optim.TerminationCode.Iterations),
+        )
+        options = Optim.Options(;
+            iterations = 1, outer_iterations = 1,
+            g_abstol = 0.4, x_abstol = 0.7, x_reltol = 0.6,
+            f_abstol = 0.8, f_reltol = 0.9, outer...,
+        )
+        result = optimize(f, g!, [-2.0], [2.0], [1.0], method, options)
+        @test Optim.minimizer(result) == [0.75]
+        @test Optim.g_residual(result) == 1.5
+        @test Optim.x_abstol(result) == options.outer_x_abstol
+        @test Optim.x_reltol(result) == options.outer_x_reltol
+        @test Optim.f_abstol(result) == options.outer_f_abstol
+        @test Optim.f_reltol(result) == options.outer_f_reltol
+        @test Optim.g_abstol(result) == options.outer_g_abstol
+        @test Optim.x_converged(result) == (reason == Optim.TerminationCode.SmallXChange)
+        @test Optim.f_converged(result) == (reason == Optim.TerminationCode.SmallObjectiveChange)
+        @test Optim.g_converged(result) == (reason == Optim.TerminationCode.GradientNorm)
+        @test Optim.converged(result) == (reason != Optim.TerminationCode.Iterations)
+        @test Optim.termination_code(result) == reason
+    end
 end

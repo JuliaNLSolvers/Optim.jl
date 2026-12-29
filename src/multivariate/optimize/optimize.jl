@@ -237,7 +237,13 @@ function _termination_code(d, gres, state, stopped_by, options)
     elseif f_abschange(state) <= options.f_abstol ||
            f_relchange(state) <= options.f_reltol
         TerminationCode.SmallObjectiveChange
-    elseif stopped_by.callback
+    else
+        _nonconvergence_code(state, stopped_by)
+    end
+end
+
+function _nonconvergence_code(state, stopped_by)
+    return if stopped_by.callback
         TerminationCode.Callback
     elseif stopped_by.iterations
         TerminationCode.Iterations
