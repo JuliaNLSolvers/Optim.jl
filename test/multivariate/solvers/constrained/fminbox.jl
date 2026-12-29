@@ -230,3 +230,61 @@ end
 @testset "#865" begin
     optimize(x -> sum(x), [0.0, 0.0], [2.0, 2.0], [1.0, 1.0], Fminbox(NelderMead()))
 end
+
+@testset "Finite equal Fminbox bounds" begin
+    lower = [2.0, 0.0]
+    @testset "$case" for (case, upper, x0, xstar, fstar) in (
+            ("one free coordinate", [2.0, 1.0], [2.0, 5.0e-8], [2.0, 0.25], 0.0),
+            ("all coordinates fixed", lower, copy(lower), lower, 0.03125),
+        )
+        function f(x)
+            @assert all(lower .<= x .<= upper)
+            return 2 * (x[1] - 2) + abs2(x[2] - 0.25) / 2
+        end
+        function g!(G, x)
+            @assert all(lower .<= x .<= upper)
+            G[1] = 2
+            G[2] = x[2] - 0.25
+            return G
+        end
+        function check_result(result)
+            @test Optim.converged(result)
+            xmin = Optim.minimizer(result)
+            @test all(xmin[i] == lower[i] for i in eachindex(lower) if lower[i] == upper[i])
+            @test xmin ≈ xstar atol = 1.0e-6
+            @test Optim.minimum(result) ≈ fstar atol = 1.0e-12
+        end
+
+        @testset "$(summary(method))" for method in (LBFGS(), BFGS(), ConjugateGradient(), GradientDescent())
+            box = Fminbox(method)
+            @testset "Analytic gradient" begin
+                check_result(optimize(f, g!, lower, upper, x0, box))
+            end
+            @testset "Default central differences" begin
+                check_result(optimize(f, lower, upper, x0, box))
+            end
+            @testset "Forward differences" begin
+                ad = Optim.ADTypes.AutoFiniteDiff(; fdtype = Val(:forward))
+                check_result(optimize(f, lower, upper, x0, box; autodiff = ad))
+            end
+        end
+    end
+
+    function scalar_objective(x)
+        @assert only(x) == 2.0
+        return only(x) - 2.0
+    end
+    result = optimize(scalar_objective, 2.0, 2.0, [2.0])
+    @test Optim.converged(result)
+    @test Optim.minimizer(result) == [2.0]
+    @test Optim.minimum(result) == 0.0
+
+    upper = [2.0, 1.0]
+    x0 = [2.0, 0.5]
+    never_called(x) = error("Invalid input must be rejected before evaluating the objective.")
+    @test_throws ArgumentError optimize(never_called, lower, upper, [2.1, 0.5])
+    @test_throws ArgumentError optimize(never_called, lower, upper, x0, Fminbox(NelderMead()))
+    @test_throws ArgumentError optimize(never_called, lower, upper, x0, Fminbox(BFGS(; manifold = Optim.Sphere())))
+    ad = Optim.ADTypes.AutoFiniteDiff(; fdtype = Val(:complex))
+    @test_throws ArgumentError optimize(never_called, lower, upper, x0; autodiff = ad)
+end
