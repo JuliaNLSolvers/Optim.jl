@@ -280,6 +280,9 @@ function update_state!(
 
     state.alpha =
         method.linesearch!(ϕ, T(1), αmax, qp; show_linesearch = method.show_linesearch)
+    if !(state.alpha > zero(state.alpha))
+        return true
+    end
 
     # Maintain a record of previous position
     copyto!(state.x_previous, state.x)
