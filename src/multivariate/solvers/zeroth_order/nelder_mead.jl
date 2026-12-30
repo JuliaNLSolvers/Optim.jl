@@ -341,7 +341,11 @@ end
 
 function initial_convergence(state::NelderMeadState, options::Options)
     nmo = nmobjective(state.f_simplex, state.m, length(state.x))
-    nmo <= options.g_abstol, !isfinite(state.f_x) || !isfinite(nmo)
+    # Positive Inf marks inadmissible simplex vertices. With a finite start,
+    # reflections and contractions can recover even though the variance is NaN.
+    stopped = !isfinite(state.f_x) || (!isfinite(nmo) &&
+        !(isfinite(Base.minimum(state.f_simplex)) && Base.maximum(state.f_simplex) == Inf))
+    return nmo <= options.g_abstol, stopped
 end
 
 function trace!(

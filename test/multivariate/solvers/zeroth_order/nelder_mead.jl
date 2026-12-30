@@ -35,6 +35,39 @@
     @test issorted(Optim.f_trace(res); rev = true)
     @test !(res.trace[1].metadata["centroid"] === res.trace[end].metadata["centroid"])
 
+    @testset "Infinite simplex vertex (#1231)" begin
+        f(x) = norm(x) > 1 ? Inf : sum(x)
+        result = optimize(f, [0.7, 0.3], NelderMead())
+        @test Optim.iterations(result) > 0
+        @test Optim.converged(result)
+        @test Optim.minimum(result) < -1.3
+        @test norm(Optim.minimizer(result)) <= 1
+
+        # The same invalid initial vertex, but with a known interior minimizer.
+        g(x) = norm(x) > 1 ? Inf : sum(abs2, x)
+        result = optimize(g, [0.7, 0.3], NelderMead())
+        @test Optim.converged(result)
+        @test Optim.minimum(result) < 1e-7
+
+        # If shrinking cannot find another admissible point, respect the iteration limit.
+        x0 = [0.7, 0.3]
+        result = optimize(x -> x == x0 ? 1.0 : Inf, x0, NelderMead(), Optim.Options(iterations = 3))
+        @test Optim.iterations(result) == 3
+        @test !Optim.converged(result)
+        @test Optim.termination_code(result) == Optim.TerminationCode.Iterations
+        @test Optim.minimizer(result) == x0
+
+        # Other nonfinite values are still rejected at initialization.
+        for invalid in (NaN, -Inf)
+            result = optimize(x -> norm(x) > 1 ? invalid : sum(x), [0.7, 0.3], NelderMead())
+            @test Optim.iterations(result) == 0
+            @test !Optim.converged(result)
+        end
+        result = optimize(x -> Inf, [0.7, 0.3], NelderMead())
+        @test Optim.iterations(result) == 0
+        @test !Optim.converged(result)
+    end
+
     # Callbacks and the trace see the best vertex so far (#1323)
     @testset "current estimate" begin
         ncalls = 0
