@@ -294,7 +294,7 @@ function optimize(
         # - `state.f`: Objective function value of the current state, ie. `d(state.x)`
         # - `state.g_x` (if available): Gradient of the objective function at the current state, i.e. `gradient(d, state.x)`
         # - `state.H_x` (if available): Hessian of the objective function at the current state, i.e. `hessian(d, state.x)` 
-        ls_failed = update_state!(d, constraints, state, method, options)
+        ls_failed = update_constrained_state!(d, constraints, state, method, options)
         ls_failed && break
 
         # Update function value, gradient and Hessian matrix (skipped by some methods that already update those in `update_state!`)
@@ -384,6 +384,9 @@ function optimize(
     )
 end
 
+update_constrained_state!(d, constraints, state, method, options) =
+    update_state!(d, constraints, state, method, options)
+
 # Fallback (for methods that don't need this)
 after_while!(d, constraints::AbstractConstraints, state, method, options) = nothing
 
@@ -445,15 +448,19 @@ function initialize_μ_λ!(
         σdivs = σ ./ s
         Δg = JI' * σdivs
         PperpΔg = Δg - JE' * (Cc \ (JE * Δg))
+        # Centered opposing bounds can cancel the signed barrier gradient.
+        # If only roundoff survives projection, use the unsigned scale.
+        if norm(PperpΔg) <= sqrt(eps(one(eltype(gf)))) * norm(JI) * norm(σdivs)
+            Δg = JI' * (1 ./ s)
+            PperpΔg = Δg - JE' * (Cc \ (JE * Δg))
+        end
         DI = dot(PperpΔg, PperpΔg)
         κperp, κI = hessian_projections((state.H_x, HcI), Pperpg, (JI * Pperpg) ./ s)
-        # Calculate μ and λI
         μ = β * (κperp == 0 ? sqrt(Dperp / DI) : min(sqrt(Dperp / DI), abs(κperp / κI)))
         if !isfinite(μ)
             Δgtilde = JI' * (1 ./ s)
             PperpΔgtilde = Δgtilde - JE' * (Cc \ (JE * Δgtilde))
-            DItilde = dot(PperpΔgtilde, PperpΔgtilde)
-            μ = β * sqrt(Dperp / DItilde)
+            μ = β * sqrt(Dperp / dot(PperpΔgtilde, PperpΔgtilde))
         end
         if !isfinite(μ) || μ == 0
             μ = one(μ)

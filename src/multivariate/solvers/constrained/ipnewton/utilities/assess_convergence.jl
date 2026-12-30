@@ -1,5 +1,5 @@
 function assess_convergence(state::IPNewtonState, d, options::Options)
-    assess_convergence(
+    x, f, g, increased = assess_convergence(
         state.x,
         state.x_previous,
         state.L_x,
@@ -9,6 +9,13 @@ function assess_convergence(state::IPNewtonState, d, options::Options)
         options.f_reltol,
         options.g_abstol,
     )
+    # During a residual-decreasing step, an unchanged primal point or
+    # Lagrangian can still accompany progress in the dual variables.
+    if state.refining
+        x &= !iszero(options.x_abstol)
+        f &= !iszero(options.f_reltol)
+    end
+    return x, f, g, increased
 end
 
 g_residual(state::IPNewtonState) =
