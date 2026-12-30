@@ -470,3 +470,49 @@ end
         @test Optim.termination_code(result) == reason
     end
 end
+
+@testset "Fminbox continues from a stationary barrier subproblem" begin
+    f(x) = only(x)
+    g!(G, x) = (G[1] = 1.0)
+    x0 = [0.25]
+    # f'(1/4) = 1 and b'(1/4) = -8/3. The first barrier subproblem
+    # is stationary at the start, while the box minimum is at x = 0.
+    result = optimize(
+        f, g!, [0.0], [1.0], x0, Fminbox(LBFGS(); mu0 = 3/8),
+        Optim.Options(; outer_iterations = 10),
+    )
+    @test Optim.iterations(result) > 1
+    @test Optim.termination_code(result) == Optim.TerminationCode.GradientNorm
+    @test Optim.g_residual(result) <= Optim.g_abstol(result)
+    @test 0 <= only(Optim.minimizer(result)) <= Optim.g_abstol(result)
+    limited = optimize(
+        f, g!, [0.0], [1.0], x0, Fminbox(LBFGS(); mu0 = 3/8),
+        Optim.Options(; outer_iterations = 1),
+    )
+    @test !Optim.converged(limited)
+    @test Optim.termination_code(limited) == Optim.TerminationCode.Iterations
+end
+
+
+struct FminboxFailFirstSearch{L}
+    search::L
+    calls::Base.RefValue{Int}
+end
+
+function (ls::FminboxFailFirstSearch)(args...)
+    ls.calls[] += 1
+    ls.calls[] <= 2 && throw(LineSearches.LineSearchException("first barrier search failed", 0.0))
+    return ls.search(args...)
+end
+
+@testset "Fminbox retries a failed search after lowering the barrier" begin
+    f(x) = abs2(only(x))
+    g!(G, x) = (G[1] = 2 * x[1])
+    search = FminboxFailFirstSearch(LineSearches.HagerZhang(), Ref(0))
+    method = Fminbox(LBFGS(; linesearch = search); mu0 = 0.25)
+    result = optimize(f, g!, [-2.0], [2.0], [1.0], method)
+    @test search.calls[] > 1
+    @test Optim.converged(result)
+    @test Optim.termination_code(result) == Optim.TerminationCode.GradientNorm
+    @test Optim.minimizer(result) ≈ [0.0] atol = 1e-8
+end

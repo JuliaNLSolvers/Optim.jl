@@ -97,6 +97,14 @@ function _barrier_term_gradient(x::T, l, u, transform) where {T}
     return g
 end
 
+function _barrier_weight_changes_gradient(box::BoxBarrier, x, g, mu, next_mu)
+    next_mu < mu || return false
+    return any(zip(x, g, box.lower, box.upper)) do (xi, gi, li, ui)
+        bi = _barrier_term_gradient(xi, li, ui, identity)
+        return muladd(mu, bi, gi) != muladd(next_mu, bi, gi)
+    end
+end
+
 function _barrier_jvp(bb::BoxBarrier, x, v)
     return sum(Broadcast.instantiate(Broadcast.broadcasted((xi, li, ui, vi) -> dot(_barrier_term_gradient(xi, li, ui, identity), vi), x, bb.lower, bb.upper, v)))
 end
@@ -703,6 +711,12 @@ function optimize(
             options.outer_f_reltol,
             options.outer_g_abstol,
         )
+    # A stationary barrier subproblem can still have a nonzero box residual.
+    # If the iterate did not move, let the next barrier weight change the subproblem.
+    if !_g_converged && x == x_previous &&
+            _barrier_weight_changes_gradient(box, x, g_x, mu, mu * T(F.mufactor))
+        _x_converged = _f_converged = false
+    end
     converged =
         _x_converged ||
         _f_converged ||
@@ -785,6 +799,10 @@ function optimize(
                     options.outer_f_reltol,
                     options.outer_g_abstol,
                 )
+            if !_g_converged && x == x_previous &&
+                    _barrier_weight_changes_gradient(box, x, g_x, mu, mu * T(F.mufactor))
+                _x_converged = _f_converged = false
+            end
             converged =
                 _x_converged ||
                 _f_converged ||
@@ -816,7 +834,8 @@ function optimize(
         callback = stopped_by_callback,
         f_increased = f_increased && !options.allow_f_increases,
         ls_failed = results.stopped_by.ls_failed && !(_x_converged || _f_converged || _g_converged),
-        iterations = results.stopped_by.iterations,
+        iterations = results.stopped_by.iterations ||
+            (iteration >= outer_iterations && !converged && !stopped),
         x_converged = _x_converged,
         f_converged = _f_converged,
         g_converged = _g_converged,
