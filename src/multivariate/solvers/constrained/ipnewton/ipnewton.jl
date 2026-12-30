@@ -72,7 +72,8 @@ mutable struct IPNewtonState{T,Tx,Tg} <: AbstractBarrierState
     μnext::T                # μ for the next iteration
     L_x::T                  # value of the Lagrangian (objective + barrier + equality) at x
     g_L_x::Tg               # gradient of the Lagrangian at x
-    H_L_x::Matrix{T}        # Hessian of the Lagrangian at x
+    H_L_x::Matrix{T}        # Reduced Hessian with the inequality multipliers eliminated
+    H_L_raw::Matrix{T}      # Lagrangian Hessian before eliminating inequalities
     L_x_previous::T           # value of the Lagrangian at x_previous
     bstate::BarrierStateVars{T}   # value of slack and λ variables (current "position")
     bgrad::BarrierStateVars{T}    # gradient of slack and λ variables at current "position"
@@ -83,6 +84,7 @@ mutable struct IPNewtonState{T,Tx,Tg} <: AbstractBarrierState
     @add_linesearch_fields() # x_ls and alpha
     b_ls::BarrierLineSearchGrad{T}
     gtilde::Tx
+    refining::Bool            # Whether the accepted step uses the unperturbed KKT equations
     Htilde::Any               # Positive Cholesky factorization of H from PositiveFactorizations.jl
 end
 
@@ -131,7 +133,8 @@ function initial_state(
         μ,
         oftype(f_x, NaN), # Store Lagrangian at x
         fill!(similar(g_x), NaN), # Store gradient of Lagrangian at x
-        fill!(similar(H_x), NaN), # Store Hessian of Lagrangian at x
+        fill!(similar(H_x), NaN), # Store reduced Hessian of Lagrangian at x
+        fill!(similar(H_x), NaN), # Store Hessian before elimination
         oftype(f_x, NaN), # Store Lagrangian at x_previous
         bstate,
         bgrad,
@@ -142,6 +145,7 @@ function initial_state(
         @initial_linesearch()..., # Maintain a cache for line search results in state.lsr
         b_ls,
         fill!(similar(g_x), NaN), # Modified gradient at x
+        false,
         0,
     )
 
@@ -210,11 +214,9 @@ function update_gtilde!(
     state
 end
 
-function update_lagrangian_h!(d, constraints::TwiceDifferentiableConstraints, state, method::IPNewton)
-    x, μ, Hxx, J = state.x, state.μ, state.H_L_x, state.constr_J
-    bstate, bgrad, bounds = state.bstate, state.bgrad, constraints.bounds
-    m, n = size(J, 1), size(J, 2)
-
+function lagrangian_x_hessian!(Hxx, constraints, state)
+    (; x, bstate) = state
+    bounds = constraints.bounds
     # Initialize the Hessian of the Langrangian with the Hessian of the objective function
     copyto!(Hxx, state.H_x)  # objective's Hessian
 
@@ -225,6 +227,16 @@ function update_lagrangian_h!(d, constraints::TwiceDifferentiableConstraints, st
     # non-objective Lagrangian terms to the existing objective Hessian Hxx.
     # This follows the approach by the CUTEst interface
     constraints.h!(Hxx, x, λ)
+
+    return Hxx
+end
+
+function update_lagrangian_h!(d, constraints::TwiceDifferentiableConstraints, state, method::IPNewton)
+    Hxx, J = state.H_L_x, state.constr_J
+    bstate, bounds = state.bstate, constraints.bounds
+    n = size(J, 2)
+
+    copyto!(Hxx, lagrangian_x_hessian!(state.H_L_raw, constraints, state))
 
     # Add the Jacobian terms (JI'*Hss*JI)
     JIc = view(J, bounds.ineqc, :)
@@ -245,41 +257,60 @@ end
 # TODO: This only works for method.linesearch = backtracking_constrained_grad
 # TODO: How are we meant to implement backtracking_constrained?.
 #       It requires both an alpha and an alphaI (αmax and αImax) ...
+function update_constrained_state!(
+        d,
+        constraints::TwiceDifferentiableConstraints,
+        state::IPNewtonState,
+        method::IPNewton{typeof(backtrack_constrained_grad)},
+        options::Options,
+    )
+    return update_state!(d, constraints, state, method, options, true)
+end
+
 function update_state!(
-    d,
-    constraints::TwiceDifferentiableConstraints,
-    state::IPNewtonState{T},
-    method::IPNewton{typeof(backtrack_constrained_grad)},
-    options::Options,
-) where {T}
+        d,
+        constraints::TwiceDifferentiableConstraints,
+        state::IPNewtonState{T},
+        method::IPNewton{typeof(backtrack_constrained_grad)},
+        options::Options,
+        refine::Bool = false,
+    ) where {T}
     state.f_x_previous, state.L_x_previous = state.f_x, state.L_x
-    bstate, bstep, bounds = state.bstate, state.bstep, constraints.bounds
+    bstate, bstep = state.bstate, state.bstep
+    # Large λ/s in the eliminated Hessian can lose the finite curvature
+    # and impair the equality Schur solve before the line search fails.
+    threshold = sqrt(eps(one(T)))
+    try_refinement = refine && (
+        state.refining ||
+            any(s < threshold * λ for (s, λ) in zip(bstate.slack_x, bstate.λx)) ||
+            any(s < threshold * λ for (s, λ) in zip(bstate.slack_c, bstate.λc))
+    )
+    state.refining = false
+    if try_refinement && refine_kkt!(d, constraints, state, method)
+        return false
+    end
     qp = solve_step!(state, constraints, options, method.show_linesearch)
-    # If a step α=1 will not change any of the parameters, we can quit now.
-    # This prevents a futile linesearch.
-    if !(qp isa NTuple{3,Any})
-        return false
+    can_step = false
+    state.alpha = zero(T)
+    if qp isa NTuple{3, Any} && !(
+            is_smaller_eps(state.x, state.s) &&
+                is_smaller_eps(bstate.slack_x, bstep.slack_x) &&
+                is_smaller_eps(bstate.slack_c, bstep.slack_c) &&
+                is_smaller_eps(bstate.λx, bstep.λx) &&
+                is_smaller_eps(bstate.λc, bstep.λc) &&
+                is_smaller_eps(bstate.λxE, bstep.λxE) &&
+                is_smaller_eps(bstate.λcE, bstep.λcE)
+        )
+        can_step = true
+        ϕ = linesearch_anon(d, constraints, state, method)
+        αmax = max_barrier_step(bstate, bstep)
+        state.alpha =
+            method.linesearch!(ϕ, one(T), αmax, qp; show_linesearch = method.show_linesearch)
     end
-    if is_smaller_eps(state.x, state.s) &&
-       is_smaller_eps(bstate.slack_x, bstep.slack_x) &&
-       is_smaller_eps(bstate.slack_c, bstep.slack_c) &&
-       is_smaller_eps(bstate.λx, bstep.λx) &&
-       is_smaller_eps(bstate.λc, bstep.λc)
-        return false
+    if !(state.alpha > zero(T))
+        (!refine || isempty(bstate)) && return can_step
+        return try_refinement || !refine_kkt!(d, constraints, state, method)
     end
-
-    # Estimate αmax, the upper bound on distance of movement along the search line
-    αmax = convert(eltype(bstate), Inf)
-    αmax = estimate_maxstep(αmax, bstate.slack_x, bstep.slack_x)
-    αmax = estimate_maxstep(αmax, bstate.slack_c, bstep.slack_c)
-    αmax = estimate_maxstep(αmax, bstate.λx, bstep.λx)
-    αmax = estimate_maxstep(αmax, bstate.λc, bstep.λc)
-
-    # Determine the actual distance of movement along the search line
-    ϕ = linesearch_anon(d, constraints, state, method)
-
-    state.alpha =
-        method.linesearch!(ϕ, T(1), αmax, qp; show_linesearch = method.show_linesearch)
 
     # Maintain a record of previous position
     copyto!(state.x_previous, state.x)
@@ -308,6 +339,142 @@ function update_state!(
 
     false
 end
+
+function max_barrier_step(bstate, bstep)
+    αmax = convert(eltype(bstate), Inf)
+    αmax = estimate_maxstep(αmax, bstate.slack_x, bstep.slack_x)
+    αmax = estimate_maxstep(αmax, bstate.slack_c, bstep.slack_c)
+    αmax = estimate_maxstep(αmax, bstate.λx, bstep.λx)
+    return estimate_maxstep(αmax, bstate.λc, bstep.λc)
+end
+
+# Refine the unperturbed KKT equations with Fischer–Burmeister complementarity.
+# Eliminate the variable with the larger complementarity derivative. This
+# retains active inequality multipliers without large Schur weights.
+function refine_kkt!(d, constraints, state, method)
+    (; bstate, bgrad, bstep, b_ls) = state
+    bounds = constraints.bounds
+    s, λ = slack(bstate), lambdaI(bstate)
+    rp = lambdaI(bgrad)
+    re = lambdaE(bgrad)
+    JI = sigma(bounds) .* jacobianI(state, bounds)
+    JE = jacobianE(state, bounds)
+    keep = findall(λ .> s)
+    drop = findall(λ .<= s)
+    ratio_drop = complementarity_ratio.(λ[drop], s[drop])
+    ratio_keep = complementarity_ratio.(s[keep], λ[keep])
+    Hd = copy(state.H_L_raw)
+    Jd = JI[drop, :]
+    Jk = JI[keep, :]
+    Hd .+= Jd' * (ratio_drop .* Jd)
+    r = [
+        -state.g_L_x - Jd' * (λ[drop] + ratio_drop .* (s[drop] - rp[drop]))
+        -re
+        s[keep] + ratio_keep .* λ[keep] - rp[keep]
+    ]
+    ne, nk = length(re), length(keep)
+    K = [
+        Hd -JE' -Jk'
+        -JE zeros(eltype(s), ne, ne + nk)
+        -Jk zeros(eltype(s), nk, ne) -Diagonal(ratio_keep)
+    ]
+    all(isfinite, K) && all(isfinite, r) || return false
+    F = LinearAlgebra.lu(K; check = false)
+    issuccess(F) || return false
+    Δ = F \ r
+    all(isfinite, Δ) || return false
+    n = length(state.x)
+    copyto!(state.s, view(Δ, 1:n))
+    ΔE = Δ[(n + 1):(n + ne)]
+    k = unpack_vec!(bstep.λxE, ΔE, 0)
+    unpack_vec!(bstep.λcE, ΔE, k)
+    Δs = JI * state.s - rp
+    Δλ = similar(λ)
+    Δλ[drop] .= -λ[drop] - ratio_drop .* (s[drop] + Δs[drop])
+    Δλ[keep] .= view(Δ, (n + ne + 1):length(Δ))
+    Δs[keep] .= -s[keep] - ratio_keep .* (λ[keep] + Δλ[keep])
+    k = unpack_vec!(bstep.slack_x, Δs, 0)
+    unpack_vec!(bstep.slack_c, Δs, k)
+    k = unpack_vec!(bstep.λx, Δλ, 0)
+    unpack_vec!(bstep.λc, Δλ, k)
+
+    # Require decrease of the KKT merit along the refinement step.
+    T = eltype(s)
+    α = min(one(T), T(0.999) * max_barrier_step(bstate, bstep))
+    αmin = sqrt(eps(one(T))) * α
+    gtrial = similar(state.g_L_x)
+    r0 = complementarity_merit(state.g_L_x, bstate, bgrad)
+    while α >= αmin && α > zero(T)
+        ls_update!(state.x_ls, state.x, state.s, α)
+        ls_update!(b_ls.bstate, bstate, bstep, α)
+        if !barrier_interior(b_ls.bstate)
+            α /= 2
+            continue
+        end
+        constraints.c!(b_ls.c, state.x_ls)
+        constraints.jacobian!(b_ls.J, state.x_ls)
+        f, g = value_gradient!(d, state.x_ls)
+        lagrangian_fg!(
+            gtrial, b_ls.bgrad, bounds, state.x_ls, f, g,
+            b_ls.c, b_ls.J, b_ls.bstate, zero(T)
+        )
+        rtrial = complementarity_merit(gtrial, b_ls.bstate, b_ls.bgrad)
+        if isfinite(f) && rtrial < r0 && rtrial <= (1 - α / 10000) * r0
+            copyto!(state.x_previous, state.x)
+            copyto!(state.x, state.x_ls)
+            ls_update!(bstate, bstate, bstep, α)
+            copyto!(state.constr_c, b_ls.c)
+            copyto!(state.constr_J, b_ls.J)
+            state.alpha = α
+            state.refining = true
+            if !isempty(s)
+                gap = dot(bstate.slack_x, bstate.λx) + dot(bstate.slack_c, bstate.λc)
+                state.μ = min(state.μ, gap / length(s))
+                state.μnext = state.μ
+            end
+            if method.show_linesearch
+                println("KKT refinement accepted α = $α, residual $r0 -> $rtrial")
+            end
+            return true
+        end
+        α /= 2
+    end
+    return false
+end
+
+# Ratio of Fischer–Burmeister derivatives for 0 <= a <= b.
+# Rationalizing avoids cancellation as a/b approaches zero.
+function complementarity_ratio(a, b)
+    t = a / b
+    h = hypot(t, one(t))
+    return abs2(t) * (h + t) / (h + one(t))
+end
+
+function complementarity_merit(g, b, r)
+    T = eltype(g)
+    return max(
+        Base.maximum(abs, g; init = zero(T)),
+        Base.maximum(abs, r.λx; init = zero(T)),
+        Base.maximum(abs, r.λc; init = zero(T)),
+        Base.maximum(abs, r.λxE; init = zero(T)),
+        Base.maximum(abs, r.λcE; init = zero(T)),
+        fischer_burmeister_residual(b.slack_x, b.λx),
+        fischer_burmeister_residual(b.slack_c, b.λc),
+    )
+end
+
+function fischer_burmeister_residual(slack, multipliers)
+    result = zero(eltype(slack))
+    for (s, λ) in zip(slack, multipliers)
+        lo, hi = minmax(s, λ)
+        t = lo / hi
+        result = max(result, lo * (2 / (1 + t + hypot(t, one(t)))))
+    end
+    return result
+end
+
+barrier_interior(b) =
+    all(>(0), b.slack_x) && all(>(0), b.slack_c) && all(>(0), b.λx) && all(>(0), b.λc)
 
 function solve_step!(
     state::IPNewtonState,

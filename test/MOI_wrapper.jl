@@ -55,6 +55,35 @@ function test_nonlinear_primal_feasibility()
     return
 end
 
+function test_primal_feasibility_after_failed_line_search()
+    model = Optim.Optimizer()
+    tol = 1e-6
+    rhs = -1e-7
+    curvature = 1e16
+    MOI.set(model, MOI.RawOptimizerAttribute("g_abstol"), tol)
+    x, y = MOI.add_variables(model, 2)
+    MOI.set(model, MOI.VariablePrimalStart(), x, 0.001)
+    MOI.set(model, MOI.VariablePrimalStart(), y, 1.0)
+    c = MOI.ScalarNonlinearFunction(:^, Any[x, 2])
+    dy = MOI.ScalarNonlinearFunction(:-, Any[y, 1.0])
+    dy2 = MOI.ScalarNonlinearFunction(:^, Any[dy, 2])
+    quadratic = MOI.ScalarNonlinearFunction(:*, Any[curvature, dy2])
+    f = MOI.ScalarNonlinearFunction(:+, Any[c, dy, quadratic])
+    MOI.set(model, MOI.ObjectiveSense(), MOI.MIN_SENSE)
+    MOI.set(model, MOI.ObjectiveFunction{typeof(f)}(), f)
+    MOI.add_constraint(model, c, MOI.EqualTo(rhs))
+    MOI.optimize!(model)
+    x_value = MOI.get(model, MOI.VariablePrimal(), x)
+    y_value = MOI.get(model, MOI.VariablePrimal(), y)
+    @test abs(x_value^2 - rhs) <= tol
+    # The constraint is independent of y, so this is a Lagrangian derivative.
+    @test abs(1 + 2 * curvature * (y_value - 1)) > tol
+    @test MOI.get(model, MOI.PrimalStatus()) == MOI.FEASIBLE_POINT
+    @test MOI.get(model, MOI.TerminationStatus()) == MOI.SLOW_PROGRESS
+    @test MOI.get(model, MOI.RawStatusString()) == "FailedLinesearch"
+    return
+end
+
 function test_MOI_Test()
     model = MOI.instantiate(Optim.Optimizer; with_cache_type = Float64)
     MOI.set(model, MOI.Silent(), true)

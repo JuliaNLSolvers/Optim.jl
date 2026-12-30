@@ -207,10 +207,8 @@ ls_update!(
 ) = ls_update!(out, base, step, αs[1]) # (αs...,))
 
 function initial_convergence(d, state, method::ConstrainedOptimizer, x0, options)
-    # TODO: Make sure state.bgrad has been evaluated at x0
-    # state.bgrad normally comes from constraints.c!(..., x0) in initial_state
     stopped = !isfinite(state.f_x) || any(!isfinite, state.g_x)
-    norm(state.g_x, Inf) + norm(state.bgrad, Inf) < options.g_abstol, stopped
+    g_residual(state) <= options.g_abstol, stopped
 end
 
 function optimize(
@@ -271,6 +269,7 @@ function optimize(
     stopped, stopped_by_time_limit = false, false
     f_limit_reached, g_limit_reached, h_limit_reached = false, false, false
     x_converged, f_converged, f_increased, counter_f_tol = false, false, false, 0
+    ls_failed = false
 
     g_converged, stopped = initial_convergence(d, state, method, x0, options)
     converged = g_converged
@@ -295,11 +294,8 @@ function optimize(
         # - `state.f`: Objective function value of the current state, ie. `d(state.x)`
         # - `state.g_x` (if available): Gradient of the objective function at the current state, i.e. `gradient(d, state.x)`
         # - `state.H_x` (if available): Hessian of the objective function at the current state, i.e. `hessian(d, state.x)` 
-        fail = update_state!(d, constraints, state, method, options)
-        if fail
-            # `fail = true` e.g. if it's forced by something in update! to stop (eg dx_dg == 0.0 in BFGS or linesearch errors)
-            break
-        end
+        ls_failed = update_constrained_state!(d, constraints, state, method, options)
+        ls_failed && break
 
         # Update function value, gradient and Hessian matrix (skipped by some methods that already update those in `update_state!`)
         # TODO: Already perform in `update_state!`?
@@ -354,7 +350,11 @@ function optimize(
     # in variables besides the option settings
     T = typeof(options.f_reltol)
     f_incr_pick = f_increased && !options.allow_f_increases
-    termination_code = TerminationCode.NotImplemented
+    termination_code = if ls_failed
+        TerminationCode.FailedLinesearch
+    else
+        TerminationCode.NotImplemented
+    end
     return MultivariateOptimizationResults(
         method,
         x0,
@@ -379,10 +379,13 @@ function optimize(
         NLSolversBase.hvp_calls(d),
         options.time_limit,
         _time - t0,
-        (;x_converged, f_converged, g_converged,f_increased, iterations = iteration == options.iterations, ls_failed=false,),
+        (;x_converged, f_converged, g_converged,f_increased, iterations = iteration == options.iterations, ls_failed,),
         termination_code,
     )
 end
+
+update_constrained_state!(d, constraints, state, method, options) =
+    update_state!(d, constraints, state, method, options)
 
 # Fallback (for methods that don't need this)
 after_while!(d, constraints::AbstractConstraints, state, method, options) = nothing
@@ -436,23 +439,28 @@ function initialize_μ_λ!(
     Pperpg = gf - JE' * (Cc \ (JE * gf))   # in the nullspace of JE
     # Set μ
     JI = jacobianI(state, bounds)
+    σ = sigma(bounds)
     if μ0 == :auto
         # Calculate projections of the Lagrangian's gradient, and
         # possibly hessian, along (∇f)_⟂
         Dperp = dot(Pperpg, Pperpg)
-        σ, s = sigma(bounds), slack(state)
+        s = slack(state)
         σdivs = σ ./ s
         Δg = JI' * σdivs
         PperpΔg = Δg - JE' * (Cc \ (JE * Δg))
+        # Centered opposing bounds can cancel the signed barrier gradient.
+        # If only roundoff survives projection, use the unsigned scale.
+        if norm(PperpΔg) <= sqrt(eps(one(eltype(gf)))) * norm(JI) * norm(σdivs)
+            Δg = JI' * (1 ./ s)
+            PperpΔg = Δg - JE' * (Cc \ (JE * Δg))
+        end
         DI = dot(PperpΔg, PperpΔg)
         κperp, κI = hessian_projections((state.H_x, HcI), Pperpg, (JI * Pperpg) ./ s)
-        # Calculate μ and λI
         μ = β * (κperp == 0 ? sqrt(Dperp / DI) : min(sqrt(Dperp / DI), abs(κperp / κI)))
         if !isfinite(μ)
             Δgtilde = JI' * (1 ./ s)
             PperpΔgtilde = Δgtilde - JE' * (Cc \ (JE * Δgtilde))
-            DItilde = dot(PperpΔgtilde, PperpΔgtilde)
-            μ = β * sqrt(Dperp / DItilde)
+            μ = β * sqrt(Dperp / dot(PperpΔgtilde, PperpΔgtilde))
         end
         if !isfinite(μ) || μ == 0
             μ = one(μ)
@@ -466,7 +474,7 @@ function initialize_μ_λ!(
     @. state.bstate.λc = μ / state.bstate.slack_c
     # Calculate λE
     λI = lambdaI(state)
-    ∇bI = gf - JI' * λI
+    ∇bI = gf - JI' * (σ .* λI)
     #    qrregularize!(QRF)  # in case of any 0 eigenvalues
     λE = Cc \ (JE * ∇bI) + (cbar(bounds) - cE(state, bounds)) / μ
     k = unpack_vec!(state.bstate.λxE, λE, 0)

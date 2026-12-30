@@ -773,3 +773,33 @@
         # TODO: Add test where we start with an infeasible point
     end
 end
+
+@testset "IPNewton signed inequality normals in equality initialization" begin
+    x = [0.0, 0.0]
+    d = TwiceDifferentiable(
+        x -> x[2],
+        (g, x) -> (g .= (0.0, 1.0)),
+        (H, x) -> fill!(H, 0),
+        x,
+    )
+    constraints = TwiceDifferentiableConstraints(
+        (c, x) -> (c[1] = x[1] - x[2]^2; c),
+        (J, x) -> (J .= [1.0 -2x[2]]),
+        (H, x, λ) -> (H[2, 2] -= 2λ[1]; H),
+        [-2.0, -1.0],
+        [2.0, nextfloat(1.0)],
+        [0.0],
+        [0.0],
+    )
+    method = IPNewton()
+    options = Optim.Options()
+    state = Optim.initial_state(method, options, d, constraints, x)
+    # At x = 0 the equality normal is e₁. The objective and the centered
+    # variable bounds contribute zero gradient in that direction.
+    @test iszero(only(state.bstate.λcE))
+    @test iszero(state.g_L_x[1])
+
+    result = optimize(d, constraints, x, method, options)
+    @test Optim.minimizer(result) ≈ [1.0, -1.0] atol = 1e-8
+    @test abs(only(constraints.c!(zeros(1), Optim.minimizer(result)))) < 1e-8
+end
