@@ -40,6 +40,28 @@ struct BoxBarrier{L,U}
     lower::L
     upper::U
 end
+
+_fixed_bound(l, u) = isfinite(l) && l == u
+
+struct FixedBoxCoordinates{I, L} <: Manifold
+    indices::I
+    lower::L
+end
+
+function retract!(m::FixedBoxCoordinates, x)
+    for i in m.indices
+        x[i] = m.lower[i]
+    end
+    return x
+end
+
+function project_tangent!(m::FixedBoxCoordinates, g, x)
+    for i in m.indices
+        g[i] = zero(eltype(g))
+    end
+    return g
+end
+
 function in_box(bb::BoxBarrier, x)
     all(x -> x[1] <= x[2] <= x[3], zip(bb.lower, x, bb.upper))
 end
@@ -73,6 +95,14 @@ function _barrier_term_gradient(x::T, l, u, transform) where {T}
         g += transform(one(T) / dxu)
     end
     return g
+end
+
+function _barrier_weight_changes_gradient(box::BoxBarrier, x, g, mu, next_mu)
+    next_mu < mu || return false
+    return any(zip(x, g, box.lower, box.upper)) do (xi, gi, li, ui)
+        bi = _barrier_term_gradient(xi, li, ui, identity)
+        return muladd(mu, bi, gi) != muladd(next_mu, bi, gi)
+    end
 end
 
 function _barrier_jvp(bb::BoxBarrier, x, v)
@@ -172,15 +202,27 @@ Fminbox implements a primal barrier method for optimization with simple
 bounds (or box constraints). A description of an approach very close to
 the one implemented here can be found in section 19.6 of Nocedal and Wright
  (sec. 19.6, 2006).
+
+A finite initial coordinate on a one-sided bound moves into the interior by
+`max(1, abs(bound)) / 100`, limited by the working precision's finite range.
+If the working precision has no finite interior point, Fminbox throws an
+`ArgumentError`.
+
+Finite equal bounds hold coordinates fixed with LBFGS, BFGS, ConjugateGradient,
+and GradientDescent on the default flat manifold. The initial fixed coordinates
+must equal their bounds. For a plain objective with `AutoFiniteDiff`, central
+and forward finite-difference probes stay inside the box. Supplied gradients
+and prebuilt objectives must handle evaluation at the fixed bounds.
+
 ## References
  - Wright, S. J. and J. Nocedal (1999), Numerical optimization. Springer Science 35.67-68: 7.
 """
 function Fminbox(
-    method::AbstractOptimizer = LBFGS();
-    mu0::Real = NaN,
-    mufactor::Real = 0.001,
-    precondprep = (P, x, l, u, mu) -> precondprepbox!(P, x, l, u, mu),
-)
+        method::AbstractOptimizer = LBFGS();
+        mu0::Real = NaN,
+        mufactor::Real = 0.001,
+        precondprep = (P, x, l, u, dfbox) -> precondprepbox!(P, x, dfbox.b.lower, dfbox.b.upper, dfbox),
+    )
     if method isa Newton || method isa NewtonTrustRegion
         throw(ArgumentError("Newton is not supported as the Fminbox optimizer."))
     end
@@ -201,26 +243,29 @@ barrier_method(m::AbstractOptimizer, P, precondprep) = error(
     "You need to specify a valid inner optimizer for Fminbox, $m is not supported. Please consult the documentation.",
 )
 
-barrier_method(m::ConjugateGradient, P, precondprep) = ConjugateGradient(
+barrier_method(m::ConjugateGradient, P, precondprep, manifold = Flat()) = ConjugateGradient(
     eta = m.eta,
     alphaguess = m.alphaguess!,
     linesearch = m.linesearch!,
     P = P,
     precondprep = precondprep,
+    manifold = manifold,
 )
 
-barrier_method(m::LBFGS, P, precondprep) = LBFGS(
+barrier_method(m::LBFGS, P, precondprep, manifold = Flat()) = LBFGS(
     alphaguess = m.alphaguess!,
     linesearch = m.linesearch!,
     P = P,
     precondprep = precondprep,
+    manifold = manifold,
 )
 
-barrier_method(m::GradientDescent, P, precondprep) = GradientDescent(
+barrier_method(m::GradientDescent, P, precondprep, manifold = Flat()) = GradientDescent(
     alphaguess = m.alphaguess!,
     linesearch = m.linesearch!,
     P = P,
     precondprep = precondprep,
+    manifold = manifold,
 )
 
 barrier_method(
@@ -229,11 +274,15 @@ barrier_method(
     precondprep,
 ) = m # use `m` as is
 
-struct BoxState{T,Tx} <: ZerothOrderState
-    x::Tx
-    f_x::T
-    x_previous::Tx
-    f_x_previous::T
+function barrier_method(m::BFGS, P, precondprep, manifold::FixedBoxCoordinates)
+    return BFGS(
+        m.alphaguess!, m.linesearch!, m.initial_invH, m.initial_stepnorm,
+        manifold, m.initial_scaling, m.self_scaling,
+    )
+end
+
+function barrier_method(m::AbstractOptimizer, P, precondprep, manifold)
+    throw(ArgumentError(lazy"Fminbox with fixed coordinates does not support $(typeof(m))."))
 end
 
 # Attempt to compute a reasonable default mu: at the starting
@@ -262,6 +311,64 @@ function initial_mu(box::BoxBarrier, x::AbstractArray, g_x::AbstractArray, F::Fm
     return mu
 end
 
+function _fixed_box_finite_diff(f, x0::AbstractArray{T}, l, u, ad::ADTypes.AutoFiniteDiff) where {T}
+    T <: AbstractFloat || throw(ArgumentError("Finite differences with fixed Fminbox coordinates require floating-point initial coordinates."))
+    central = ad.fdtype in (Val(:central), Val{:central})
+    if !(central || ad.fdtype in (Val(:forward), Val{:forward}))
+        throw(ArgumentError("Fminbox with fixed coordinates supports central and forward finite differences."))
+    end
+
+    # Older supported ADTypes versions lack step-size and direction options.
+    default_step = central ? cbrt(eps(T)) : sqrt(eps(T))
+    relstep = hasproperty(ad, :relstep) ? something(ad.relstep, default_step) : default_step
+    absstep = hasproperty(ad, :absstep) ? something(ad.absstep, relstep) : relstep
+    dir = !central && hasproperty(ad, :dir) ? ad.dir : true
+    trial = similar(x0)
+
+    function fg!(g, x)
+        fx = f(x)
+        copyto!(trial, x)
+        for i in eachindex(x, l, u)
+            if _fixed_bound(l[i], u[i])
+                g[i] = zero(T)
+                continue
+            end
+
+            xi = x[i]
+            h = max(absstep, relstep * abs(xi)) * abs(dir)
+            lo, hi = T(l[i]), T(u[i])
+            lo < l[i] && (lo = nextfloat(lo))
+            hi > u[i] && (hi = prevfloat(hi))
+            lo = max(lo, -floatmax(T))
+            hi = min(hi, floatmax(T))
+            left = clamp(T(xi - h), lo, hi)
+            right = clamp(T(xi + h), lo, hi)
+            if !(left < right)
+                throw(ArgumentError(lazy"No representable finite difference step at index $i."))
+            end
+
+            # Use the actual displacement after clipping the probes to the box.
+            if central
+                trial[i] = left
+                fl = left == xi ? fx : f(trial)
+                trial[i] = right
+                fr = right == xi ? fx : f(trial)
+                g[i] = (fr - fl) / (right - left)
+            else
+                next = dir > 0 ? right : left
+                if next == xi
+                    next = dir > 0 ? left : right
+                end
+                trial[i] = next
+                g[i] = (f(trial) - fx) / (next - xi)
+            end
+            trial[i] = xi
+        end
+        return fx
+    end
+    return OnceDifferentiable(f, fg!, fg!, x0, zero(T))
+end
+
 function optimize(
     f,
     l::AbstractArray,
@@ -275,7 +382,13 @@ function optimize(
     if f isa NonDifferentiable
         f = f.f
     end
-    od = OnceDifferentiable(f, x0, zero(eltype(x0)); inplace, autodiff)
+    od = if autodiff isa ADTypes.AutoFiniteDiff &&
+            !(f isa Union{InplaceObjective, NotInplaceObjective}) &&
+            any(t -> _fixed_bound(t...), zip(l, u))
+        _fixed_box_finite_diff(f, x0, l, u, autodiff)
+    else
+        OnceDifferentiable(f, x0, zero(eltype(x0)); inplace, autodiff)
+    end
     optimize(od, l, u, x0, F, options)
 end
 
@@ -298,10 +411,14 @@ end
 
 function optimize(f, l::Number, u::Number, x0::AbstractArray; autodiff::ADTypes.AbstractADType = DEFAULT_AD_TYPE)
     T = eltype(x0)
+    lower, upper = T(l), T(u)
+    if _fixed_bound(lower, upper)
+        return optimize(f, lower, upper, x0, Fminbox(); autodiff)
+    end
     optimize(
         OnceDifferentiable(f, x0, zero(T); autodiff),
-        Fill(T(l), size(x0)...),
-        Fill(T(u), size(x0)...),
+        Fill(lower, size(x0)...),
+        Fill(upper, size(x0)...),
         x0,
         Fminbox(),
         Options(),
@@ -408,6 +525,20 @@ function optimize(
     optimize(f, g, Fill(T(l), size(x0)...), T.(u), x0, opt; inplace, autodiff)
 end
 
+function _fminbox_step_above(lower)
+    step = max(one(lower), abs(lower)) / oftype(lower, 100)
+    x = lower + step
+    if isinf(x)
+        x = floatmax(typeof(lower))
+    elseif x == lower
+        x = nextfloat(lower)
+    end
+    if !(lower < x && isfinite(x))
+        throw(ArgumentError("No representable finite interior point for the one-sided bound."))
+    end
+    return x
+end
+
 function optimize(
     df::OnceDifferentiable,
     l::AbstractArray,
@@ -434,18 +565,29 @@ function optimize(
     # by using the sum of the absolute values of the contributions
     # from each edge.
     boundaryidx = Vector{Int}()
+    fixed = nothing
     for i in eachindex(l)
         thisx = x[i]
         thisl = l[i]
         thisu = u[i]
 
-        if thisx == thisl
-            thisx = T(99) / 100 * thisl + T(1) / 100 * thisu
-            x[i] = thisx
+        if _fixed_bound(thisl, thisu)
+            thisx == thisl || throw(ArgumentError(lazy"Initial x[$i]=$thisx must equal the fixed bound $thisl."))
+            fixed === nothing && (fixed = eltype(eachindex(l))[])
+            push!(fixed, i)
+        elseif thisx == thisl
+            x[i] = if isfinite(thisx) && thisu == Inf
+                _fminbox_step_above(thisx)
+            else
+                T(99) / 100 * thisl + T(1) / 100 * thisu
+            end
             push!(boundaryidx, i)
         elseif thisx == thisu
-            thisx = T(1) / 100 * thisl + T(99) / 100 * thisu
-            x[i] = thisx
+            x[i] = if isfinite(thisx) && thisl == -Inf
+                -_fminbox_step_above(-thisx)
+            else
+                T(1) / 100 * thisl + T(99) / 100 * thisu
+            end
             push!(boundaryidx, i)
         elseif thisx < thisl || thisx > thisu
             throw(
@@ -461,10 +603,26 @@ function optimize(
         )
     end
 
-    dfbox = BarrierWrapper(df, zero(T), l, u)
+    bl, bu = l, u
+    manifold = Flat()
+    if fixed !== nothing
+        if hasproperty(F.method, :manifold) && !(F.method.manifold isa Flat)
+            throw(ArgumentError("Fminbox cannot combine fixed coordinates with another manifold."))
+        end
+        manifold = FixedBoxCoordinates(fixed, l)
+        # The manifold enforces equality, so fixed coordinates contribute no barrier.
+        bl = map((li, ui) -> _fixed_bound(li, ui) ? T(-Inf) : li, l, u)
+        bu = map((li, ui) -> _fixed_bound(li, ui) ? T(Inf) : ui, l, u)
+    end
+    dfbox = BarrierWrapper(df, zero(T), bl, bu)
     # Use the barrier-aware preconditioner to define
     # barrier-aware optimization method instance (precondition relevance)
-    _optimizer = barrier_method(F.method, P, (P, x) -> F.precondprep(P, x, l, u, dfbox))
+    precondprep = (P, x) -> F.precondprep(P, x, l, u, dfbox)
+    _optimizer = if fixed === nothing
+        barrier_method(F.method, P, precondprep)
+    else
+        barrier_method(F.method, P, precondprep, manifold)
+    end
 
     # we wait until state has been initialized to set the initial mu because we need the gradient of the objective
     state = initial_state(_optimizer, options, df, x)
@@ -475,7 +633,7 @@ function optimize(
     else
         copy(gradient!(dfbox, x))
     end
-    box = BoxBarrier(l, u)
+    box = dfbox.b
     mu = initial_mu(box, x, g_x, F)
 
     if show_trace > 00
@@ -503,7 +661,7 @@ function optimize(
 
     # We add the barrier term to the objective function
     # Since this changes the objective of the inner optimizer, we have to reset its state
-    dfbox = BarrierWrapper(df, mu, l, u)
+    dfbox = BarrierWrapper(df, mu, bl, bu)
     reset!(_optimizer, state, dfbox, x)
 
     # Store current state
@@ -537,7 +695,9 @@ function optimize(
     end
 
     # Test for convergence
-    g = x .- clamp.(x .- g_x, l, u)
+    # Evaluate the projected displacement without subtracting a small step from x.
+    g = clamp.(g_x, x .- u, x .- l)
+    project_tangent!(manifold, g, x)
     _x_converged, _f_converged, _g_converged, f_increased =
         assess_convergence(
             x,
@@ -551,6 +711,12 @@ function optimize(
             options.outer_f_reltol,
             options.outer_g_abstol,
         )
+    # A stationary barrier subproblem can still have a nonzero box residual.
+    # If the iterate did not move, let the next barrier weight change the subproblem.
+    if !_g_converged && x == x_previous &&
+            _barrier_weight_changes_gradient(box, x, g_x, mu, mu * T(F.mufactor))
+        _x_converged = _f_converged = false
+    end
     converged =
         _x_converged ||
         _f_converged ||
@@ -583,7 +749,7 @@ function optimize(
 
             # We need to update the barrier term of the objective function.
             # Since this changes the objective of the inner optimizer, we have to reset its state
-            dfbox = BarrierWrapper(df, mu, l, u)
+            dfbox = BarrierWrapper(df, mu, bl, bu)
             reset!(_optimizer, state, dfbox, x)
 
             # Store current state
@@ -618,7 +784,8 @@ function optimize(
             end
 
             # Test for convergence
-            g .= x .- clamp.(x .- g_x, l, u)
+            g .= clamp.(g_x, x .- u, x .- l)
+            project_tangent!(manifold, g, x)
             _x_converged, _f_converged, _g_converged, f_increased =
                 assess_convergence(
                     x,
@@ -632,6 +799,10 @@ function optimize(
                     options.outer_f_reltol,
                     options.outer_g_abstol,
                 )
+            if !_g_converged && x == x_previous &&
+                    _barrier_weight_changes_gradient(box, x, g_x, mu, mu * T(F.mufactor))
+                _x_converged = _f_converged = false
+            end
             converged =
                 _x_converged ||
                 _f_converged ||
@@ -647,6 +818,14 @@ function optimize(
         end
     end
 
+    dx = x_abschange(x, x_previous)
+    df_abs = f_abschange(f_x, f_x_previous)
+    if results.stopped_by.ls_failed
+        # Unchanged x or f after a failed search cannot certify convergence.
+        _x_converged &= !iszero(dx)
+        _f_converged &= f_x < f_x_previous
+    end
+
     stopped_by = (
         f_limit_reached = false,
         g_limit_reached = false,
@@ -654,14 +833,25 @@ function optimize(
         time_limit = stopped_by_time_limit,
         callback = stopped_by_callback,
         f_increased = f_increased && !options.allow_f_increases,
-        ls_failed = false,
-        iterations = results.stopped_by.iterations,
+        ls_failed = results.stopped_by.ls_failed && !(_x_converged || _f_converged || _g_converged),
+        iterations = results.stopped_by.iterations ||
+            (iteration >= outer_iterations && !converged && !stopped),
         x_converged = _x_converged,
         f_converged = _f_converged,
         g_converged = _g_converged,
         small_trustregion_radius = false,
     )
-    termination_code = _termination_code(df, g_residual(g), BoxState(x, f_x, x_previous, f_x_previous), stopped_by, options)
+    termination_code = if _g_converged
+        TerminationCode.GradientNorm
+    elseif stopped_by.ls_failed
+        TerminationCode.FailedLinesearch
+    elseif _x_converged
+        iszero(dx) ? TerminationCode.NoXChange : TerminationCode.SmallXChange
+    elseif _f_converged
+        iszero(df_abs) ? TerminationCode.NoObjectiveChange : TerminationCode.SmallObjectiveChange
+    else
+        _nonconvergence_code((; f_x), stopped_by)
+    end
 
     return MultivariateOptimizationResults(
         F,
@@ -669,15 +859,15 @@ function optimize(
         x,
         f_x,
         iteration,
-        results.x_abstol,
-        results.x_reltol,
-        x_abschange(x, x_previous),
+        oftype(results.x_abstol, options.outer_x_abstol),
+        oftype(results.x_reltol, options.outer_x_reltol),
+        dx,
         x_relchange(x, x_previous),
-        results.f_abstol,
-        results.f_reltol,
-        f_abschange(f_x, f_x_previous),
+        oftype(results.f_abstol, options.outer_f_abstol),
+        oftype(results.f_reltol, options.outer_f_reltol),
+        df_abs,
         f_relchange(f_x, f_x_previous),
-        results.g_abstol,
+        oftype(results.g_abstol, options.outer_g_abstol),
         g_residual(g),
         results.trace,
         results.f_calls,
