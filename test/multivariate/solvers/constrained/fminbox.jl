@@ -54,6 +54,28 @@ import LinearAlgebra: Symmetric, eigmin
     l = fill(-boxl, N)
     u = fill(boxl, N)
     initial_x = (rand(N) .- 0.5) .* boxl
+
+    # Evaluate the same quadratic relative to a point near the box minimum
+    # to avoid subtracting large terms when GradientDescent takes small steps.
+    anchor = A \ b
+    anchor_index = argmax(abs.(anchor))
+    free_at_anchor = setdiff(1:N, (anchor_index,))
+    anchor[anchor_index] = clamp(anchor[anchor_index], l[anchor_index], u[anchor_index])
+    anchor[free_at_anchor] = A[:, free_at_anchor] \ (b - A[:, anchor_index] * anchor[anchor_index])
+    hessian = A'A
+    anchor_gradient = A' * (A * anchor - b)
+    function centered_quadratic!(g, x)
+        displacement = x - anchor
+        Hd = hessian * displacement
+        if g !== nothing
+            g .= Hd .+ anchor_gradient
+        end
+        return dot(displacement, Hd) / 2 + dot(anchor_gradient, displacement)
+    end
+    gd_objective = OnceDifferentiable(
+        x -> centered_quadratic!(nothing, x), centered_quadratic!, centered_quadratic!, initial_x,
+    )
+
     for (method, default_gd) in (
             (Fminbox(ConjugateGradient()), false),
             (Fminbox(GradientDescent()), true),
@@ -62,7 +84,7 @@ import LinearAlgebra: Symmetric, eigmin
             (Fminbox(BFGS()), false),
         )
         debug_printing && printstyled("Solver: ", summary(method.method), "\n", color = :green)
-        results = optimize(_objective, l, u, initial_x, method)
+        results = optimize(default_gd ? gd_objective : _objective, l, u, initial_x, method)
         test_summary(results, "Fminbox with $(summary(method.method))")
         opt_x = Optim.minimizer(results)
         if default_gd
